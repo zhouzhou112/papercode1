@@ -1,0 +1,17 @@
+{
+  "year": 2024,
+  "netcdf": "D:\\CodexWork\\arcgis-Project1210v7_025deg\\derived\\offshore_wind_realyear_BJT_2024.nc",
+  "shape_grid_time": [
+    1381,
+    8760
+  ],
+  "grid_id_unique": true,
+  "cf_min": 0.0,
+  "cf_max": 0.949999988079071,
+  "cf_nan_count": 0,
+  "local_first": "2024-01-01T00:00:00.000000000",
+  "local_last": "2024-12-31T23:00:00.000000000",
+  "notes": [
+    "Beijing-time February 29 removed to produce 8760 hours"
+  ]
+}

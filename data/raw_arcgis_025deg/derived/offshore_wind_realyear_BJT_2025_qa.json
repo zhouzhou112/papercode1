@@ -1,0 +1,15 @@
+{
+  "year": 2025,
+  "netcdf": "D:\\CodexWork\\arcgis-Project1210v7_025deg\\derived\\offshore_wind_realyear_BJT_2025.nc",
+  "shape_grid_time": [
+    1381,
+    8760
+  ],
+  "grid_id_unique": true,
+  "cf_min": 0.0,
+  "cf_max": 0.949999988079071,
+  "cf_nan_count": 0,
+  "local_first": "2025-01-01T00:00:00.000000000",
+  "local_last": "2025-12-31T23:00:00.000000000",
+  "notes": []
+}

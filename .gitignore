@@ -1,0 +1,27 @@
+# Large inputs
+*.mat
+*.xlsx
+*.xls
+
+# Results and generated outputs
+outputs*/
+figures*/
+tables*/
+*_outputs/
+*_results/
+*.csv
+*.png
+*.fig
+*.log
+
+# MATLAB/editor/temp files
+*.asv
+*.m~
+*.tmp
+*.bak*
+
+# Python/cache/editor metadata
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

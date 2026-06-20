@@ -47,7 +47,8 @@ for ci = 1:numel(cases)
         [cost,cost_diags{yi}] = rev04_cost_snapshot(ccase, year, sc, learn);
         annual_add = zero_additions();
         for p = 1:numel(provinces)
-            assets{p} = rev04_apply_replacements(assets{p}, cost, year, ccase);
+            [assets{p},replace_add] = rev04_apply_replacements(assets{p}, cost, year, ccase);
+            annual_add = sum_additions(annual_add, replace_add);
             r = rev04_solve_core_lp(I, ccase, provinces(p), year, cost, assets{p}, "fixed_target", NaN);
             assert(r.feasible, 'Ramp calibration path infeasible: %s %s %d.', sc, provinces(p), year);
             summary = [summary; rev04_result_row(r, sc)]; %#ok<AGROW>

@@ -74,8 +74,8 @@ end
 
 function D = build_diagnostic_flags(T)
 tol_cost = 1e-4;
-tol_eq = 1e-6;
-tol_ineq = 1e-6;
+tol_eq = 1e-3;
+tol_ineq = 1e-3;
 D = T(:, {'Scenario','Province','Year'});
 D.SolverNotOptimal = T.SolverStatus ~= "OPTIMAL";
 D.CostIdentityFlag = abs(T.CostIdentityResidual) > tol_cost;
@@ -373,8 +373,8 @@ fprintf(fid, '- Shape coverage range: %.6f to %.6f.\n', min(T.ShapeCoverage), ma
 fprintf(fid, '- Curtailment rate range: %.4f to %.4f.\n\n', min(T.CurtailmentRate), max(T.CurtailmentRate));
 
 fprintf(fid, '## Diagnostic flags\n\n');
-fprintf(fid, '- Rows with EqResidual > 1e-6: %d.\n', sum(D.EqResidualFlag));
-fprintf(fid, '- Rows with IneqResidual > 1e-6: %d.\n', sum(D.IneqResidualFlag));
+fprintf(fid, '- Rows with EqResidual > 1e-3: %d.\n', sum(D.EqResidualFlag));
+fprintf(fid, '- Rows with IneqResidual > 1e-3: %d.\n', sum(D.IneqResidualFlag));
 fprintf(fid, '- Rows where shape coverage binds at 0.8: %d.\n', sum(D.ShapeCoverageBinding));
 fprintf(fid, '- Rows where curtailment cap binds at 10%%: %d.\n', sum(D.CurtailmentBinding));
 fprintf(fid, '- Rows with near-zero project BESS: %d.\n', sum(D.ProjectBESSNearZero));

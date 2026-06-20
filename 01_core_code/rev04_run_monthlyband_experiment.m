@@ -40,6 +40,8 @@ cfg.delivery.annual_energy_tolerance = double(get_opt(opts,'annual_energy_tolera
 cfg.solver.output_flag = double(get_opt(opts,'solver_output_flag',cfg.solver.output_flag));
 cfg.solver.time_limit_s = double(get_opt(opts,'solver_time_limit_s',cfg.solver.time_limit_s));
 cfg.solver.threads = double(get_opt(opts,'solver_threads',cfg.solver.threads));
+cfg.solver.feasibility_tol = double(get_opt(opts,'solver_feasibility_tol',cfg.solver.feasibility_tol));
+cfg.solver.optimality_tol = double(get_opt(opts,'solver_optimality_tol',cfg.solver.optimality_tol));
 cfg.solver.method = double(get_opt(opts,'solver_method',cfg.solver.method));
 cfg.solver.crossover = double(get_opt(opts,'solver_crossover',cfg.solver.crossover));
 cfg.solver.numeric_focus = double(get_opt(opts,'solver_numeric_focus',cfg.solver.numeric_focus));
@@ -55,6 +57,12 @@ cfg.solver.pdhg_abstol = double(get_opt(opts,'solver_pdhg_abstol',cfg.solver.pdh
 cfg.solver.pdhg_reltol = double(get_opt(opts,'solver_pdhg_reltol',cfg.solver.pdhg_reltol));
 cfg.solver.pdhg_iterlimit = double(get_opt(opts,'solver_pdhg_iterlimit',cfg.solver.pdhg_iterlimit));
 cfg.solver.pdhg_gpu = double(get_opt(opts,'solver_pdhg_gpu',cfg.solver.pdhg_gpu));
+cfg.solver.acceptance_tol_MW = double(get_opt(opts,'solver_acceptance_tol_MW',cfg.solver.acceptance_tol_MW));
+cfg.solver.acceptance_tol_frac = double(get_opt(opts,'solver_acceptance_tol_frac',cfg.solver.acceptance_tol_frac));
+cfg.solver.scale_site_constraints = logical(get_opt(opts,'solver_scale_site_constraints',cfg.solver.scale_site_constraints));
+cfg.solver.matrix_diagnostics = logical(get_opt(opts,'solver_matrix_diagnostics',cfg.solver.matrix_diagnostics));
+cfg.solver.matrix_tiny_coeff_tol = double(get_opt(opts,'solver_matrix_tiny_coeff_tol',cfg.solver.matrix_tiny_coeff_tol));
+cfg.solver.matrix_warn_range = double(get_opt(opts,'solver_matrix_warn_range',cfg.solver.matrix_warn_range));
 cfg.solver.log_to_file = logical(get_opt(opts,'solver_log_to_file',cfg.solver.log_to_file));
 cfg.solver.log_dir = string(get_opt(opts,'solver_log_dir',cfg.solver.log_dir));
 cfg = rev04_configure_gurobi(cfg, opts);
@@ -126,7 +134,8 @@ for ci = 1:numel(cases)
         [cost,cost_diags{yi}] = rev04_cost_snapshot(ccase,year,sc,learn);
         annual_add = zero_additions();
         for p = 1:numel(provinces)
-            assets{p}=rev04_apply_replacements(assets{p},cost,year,ccase);
+            [assets{p},replace_add]=rev04_apply_replacements(assets{p},cost,year,ccase);
+            annual_add=sum_additions(annual_add,replace_add);
             cprov = apply_province_hourly_band_override(ccase, provinces(p));
             result_file = fullfile(lpdir, sprintf('result_%s_%s_%d.mat', char(sc), char(provinces(p)), year));
             loaded_lp = false;
@@ -192,7 +201,8 @@ out=struct('summary',summary,'rdu_development',rdu_development, ...
     'qa_project_bess_ramp',qa_project,'qa_h2_role',qa_h2, ...
     'qa_storage_roles',qa_roles,'qa_monthly_delivery_band',qa_monthly, ...
     'qa_hourly_delivery_band_top',qa_hourly_top, ...
-    'qa_smooth_dispatch',qa_smooth,'qa_dispatch_tiebreak',qa_tiebreak,'output_dir',od);
+    'qa_smooth_dispatch',qa_smooth,'qa_dispatch_tiebreak',qa_tiebreak, ...
+    'cases',case_outputs,'output_dir',od);
 fprintf('Monthlyband experiment outputs written to:\n%s\n', od);
 end
 
@@ -202,7 +212,8 @@ if isfield(opts,name), v = opts.(name); end
 end
 
 function tf = is_unified_lp_result(r)
-tf = isstruct(r) && isfield(r,'pgrid_MW') && isfield(r,'site_bess_P_add_MW') && isfield(r,'lp_size');
+tf = isstruct(r) && isfield(r,'pgrid_MW') && isfield(r,'site_bess_P_add_MW') && ...
+    isfield(r,'site_curt_implicit_negative_violation_max_MW') && isfield(r,'lp_size');
 end
 
 function write_manifest(cfg, provinces, cases, years, opts, od)
@@ -231,6 +242,8 @@ fprintf(fid,'hourly_band_delta_low_values=%s\n',mat2str(cfg.delivery.hourly_band
 fprintf(fid,'annual_energy_tolerance=%.6g\n',cfg.delivery.annual_energy_tolerance);
 fprintf(fid,'solver_time_limit_s=%.6g\n',cfg.solver.time_limit_s);
 fprintf(fid,'solver_threads=%.6g\n',cfg.solver.threads);
+fprintf(fid,'solver_feasibility_tol=%.6g\n',cfg.solver.feasibility_tol);
+fprintf(fid,'solver_optimality_tol=%.6g\n',cfg.solver.optimality_tol);
 fprintf(fid,'solver_method=%.6g\n',cfg.solver.method);
 fprintf(fid,'solver_crossover=%.6g\n',cfg.solver.crossover);
 fprintf(fid,'solver_numeric_focus=%.6g\n',cfg.solver.numeric_focus);
@@ -246,6 +259,12 @@ fprintf(fid,'solver_pdhg_abstol=%.6g\n',cfg.solver.pdhg_abstol);
 fprintf(fid,'solver_pdhg_reltol=%.6g\n',cfg.solver.pdhg_reltol);
 fprintf(fid,'solver_pdhg_iterlimit=%.6g\n',cfg.solver.pdhg_iterlimit);
 fprintf(fid,'solver_pdhg_gpu=%.6g\n',cfg.solver.pdhg_gpu);
+fprintf(fid,'solver_acceptance_tol_MW=%.6g\n',cfg.solver.acceptance_tol_MW);
+fprintf(fid,'solver_acceptance_tol_frac=%.6g\n',cfg.solver.acceptance_tol_frac);
+fprintf(fid,'solver_scale_site_constraints=%d\n',cfg.solver.scale_site_constraints);
+fprintf(fid,'solver_matrix_diagnostics=%d\n',cfg.solver.matrix_diagnostics);
+fprintf(fid,'solver_matrix_tiny_coeff_tol=%.6g\n',cfg.solver.matrix_tiny_coeff_tol);
+fprintf(fid,'solver_matrix_warn_range=%.6g\n',cfg.solver.matrix_warn_range);
 fprintf(fid,'solver_log_to_file=%d\n',cfg.solver.log_to_file);
 fprintf(fid,'solver_log_dir=%s\n',cfg.solver.log_dir);
 if isfield(cfg.solver,'gurobi_home')
@@ -386,19 +405,22 @@ grid_ramp_max_MW_per_h = field_scalar(r,'grid_ramp_max_MW_per_h',NaN);
 site_energy_balance_max_abs = field_scalar(r,'site_energy_balance_max_abs',NaN);
 site_soc_residual_max_abs = field_scalar(r,'site_soc_residual_max_abs',NaN);
 site_grid_capacity_violation_max_MW = field_scalar(r,'site_grid_capacity_violation_max_MW',NaN);
+site_curt_implicit_negative_violation_max_MW = field_scalar(r,'site_curt_implicit_negative_violation_max_MW',NaN);
 site_curtailment_bound_violation_max_MW = field_scalar(r,'site_curtailment_bound_violation_max_MW',NaN);
 flag="ok";
 if isfinite(ratio) && ratio>1.0, flag="critical"; elseif isfinite(ratio) && ratio>0.5, flag="warning"; end
 row=table(r.province,r.year,string(scenario),ramp_limit,raw50,raw85,raw90,raw95, ...
     grid_ramp_violation_max_MW,grid_ramp_max_MW_per_h,site_energy_balance_max_abs, ...
     site_soc_residual_max_abs,site_grid_capacity_violation_max_MW, ...
-    site_curtailment_bound_violation_max_MW,site_bess_P_MW,site_bess_E_MWh, ...
+    site_curt_implicit_negative_violation_max_MW,site_curtailment_bound_violation_max_MW, ...
+    site_bess_P_MW,site_bess_E_MWh, ...
     ratio,r.project_curt_MWh/1000,string(flag), ...
     'VariableNames',{'province','year','scenario','ramp_limit_pu_per_h', ...
     'raw_ramp_p50','raw_ramp_p85','raw_ramp_p90','raw_ramp_p95', ...
     'grid_ramp_violation_max_MW','grid_ramp_max_MW_per_h','site_energy_balance_max_abs', ...
     'site_soc_residual_max_abs','site_grid_capacity_violation_max_MW', ...
-    'site_curtailment_bound_violation_max_MW','site_bess_P_MW','site_bess_E_MWh', ...
+    'site_curt_implicit_negative_violation_max_MW','site_curtailment_bound_violation_max_MW', ...
+    'site_bess_P_MW','site_bess_E_MWh', ...
     'site_bess_P_over_W','project_curtailment_GWh','warning_level'});
 end
 

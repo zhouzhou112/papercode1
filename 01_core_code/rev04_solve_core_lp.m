@@ -30,7 +30,13 @@ D = squeeze(double(I.D_MW(prov_idx,iy,:)));
 shape_unit = D / sum(D);
 fixed_target = I.Etarget_MWh(prov_idx,iy);
 fixed_profile = double(state.fixed_profile_MW(:));
-annual_scale = max([fixed_target; state.fixed_raw_MWh+sum(P.raw_MWh); 1e6]);
+max_package_raw_MWh = 0;
+if ~isempty(P.raw_MWh)
+    max_package_raw_MWh = max(P.raw_MWh(:));
+end
+delivery_scale = max([fixed_target; 1e6]);
+curtailment_scale = max([fixed_target; max_package_raw_MWh; 1e6]);
+annual_scale = delivery_scale;
 cost_scale = 1e6;
 hourly_band_delta_this_year = hourly_band_delta_for_year(year);
 hourly_band_delta_up_this_year = hourly_band_delta_side_for_year(year, "up");
@@ -41,6 +47,10 @@ site_bess_energy_max_ratio = double(get_project_bess_opt('site_bess_energy_max_r
 site_bess_vom_USD_per_MWh = double(get_project_bess_opt('site_vom_USD_per_MWh', 0));
 site_flow_penalty_USD_per_MWh = double(get_project_bess_opt('flow_penalty', 0));
 allow_grid_output_above_wind_capacity = logical(get_project_bess_opt('allow_grid_output_above_wind_capacity', false));
+scale_site_constraints = true;
+if isfield(cfg,'solver') && isfield(cfg.solver,'scale_site_constraints')
+    scale_site_constraints = logical(cfg.solver.scale_site_constraints);
+end
 
 dispatch_tiebreak_enable = false;
 dispatch_tiebreak_cost_USD_per_MWh = 0;
@@ -79,7 +89,7 @@ idx.pgrid = alloc(P.n*T);
 idx.site_ch = alloc(P.n*T);
 idx.site_dis = alloc(P.n*T);
 idx.site_soc = alloc(P.n*T);
-idx.site_curt = alloc(P.n*T);
+idx.site_curt = [];
 idx.site_bess_P = alloc(P.n);
 idx.site_bess_E = alloc(P.n);
 idx.pdel = alloc(T); idx.credit = alloc(T); idx.curt = alloc(T);
@@ -196,6 +206,7 @@ end
 logstage("objective");
 
 % Hourly electricity balance.
+Aeq_block_defs = struct('label',{},'start_row',{},'end_row',{});
 Aeq = sparse(T,nvar);
 if P.n > 0
     rows = repmat((1:T)', P.n, 1);
@@ -211,37 +222,47 @@ if cfg.p2h.enabled
     Aeq(:,idx.p2h)=speye(T);
 end
 beq = fixed_profile;
+record_aeq_block("power_balance",1,T);
 logstage("balance");
 
-% Site-side wind, BESS, curtailment, and grid-injection definitions.
+% Site-side BESS SOC and capacity definitions. Site curtailment is implicit:
+% site_curt = RawProfile*x - pgrid - site_ch + site_dis.
 if P.n > 0
-    [Asite,bsite] = site_energy_balance();
     [Asoc,bsoc] = site_soc_balance();
     [Adur,bdur] = site_duration_equalities();
-    Aeq = [Aeq; Asite; Asoc; Adur];
-    beq = [beq; bsite; bsoc; bdur];
+    row0 = size(Aeq,1);
+    Aeq = [Aeq; Asoc; Adur];
+    beq = [beq; bsoc; bdur];
+    record_aeq_block("site_soc_balance",row0+1,row0+size(Asoc,1));
+    record_aeq_block("site_duration_equalities",row0+size(Asoc,1)+1,row0+size(Asoc,1)+size(Adur,1));
 end
 logstage("site equalities");
 
 % Annual cyclic storage inventories.
 [Ab,bb] = block_soc(idx.bch,idx.bdis,idx.bsoc,cost.bess.eta_ch,cost.bess.eta_dis,cost.bess.closure_h);
 [Av,bv] = block_soc(idx.vch,idx.vdis,idx.vsoc,cost.vrb.eta_ch,cost.vrb.eta_dis,cost.vrb.closure_h);
+row0 = size(Aeq,1);
 Aeq=[Aeq;Ab;Av]; beq=[beq;bb;bv];
+record_aeq_block("system_bess_soc",row0+1,row0+size(Ab,1));
+record_aeq_block("vrb_soc",row0+size(Ab,1)+1,row0+size(Ab,1)+size(Av,1));
 if h2_available
     [Ah,bh] = block_soc(idx.hel,idx.hgen,idx.hsoc,cost.h2.eta_el,cost.h2.eta_gen,cost.h2.closure_h);
+    row0 = size(Aeq,1);
     Aeq=[Aeq;Ah]; beq=[beq;bh];
+    record_aeq_block("h2_soc",row0+1,row0+size(Ah,1));
 end
 logstage("equalities");
 
 A_blocks = {}; b_blocks = {};
+A_block_labels = strings(0,1);
 % Credited delivery must be both physically delivered and under the shaped target.
-R=sparse(T,nvar); R(:,idx.credit)=speye(T); R(:,idx.pdel)=-speye(T); append(R,zeros(T,1));
+R=sparse(T,nvar); R(:,idx.credit)=speye(T); R(:,idx.pdel)=-speye(T); append(R,zeros(T,1),"credit_le_pdel");
 R=sparse(T,nvar); R(:,idx.credit)=speye(T);
 if is_frontier
     R(:,idx.contract)=-shape_unit;
-    append(R,zeros(T,1));
+    append(R,zeros(T,1),"credit_le_shape");
 else
-    append(R,shape_unit*fixed_target);
+    append(R,shape_unit*fixed_target,"credit_le_shape");
 end
 
 % Optional single-stage dispatch tie-breaks. These variables are excluded
@@ -251,16 +272,16 @@ if ~isempty(idx.tb_level)
     R=sparse(T,nvar); R(:,idx.pdel)=speye(T); R(:,idx.tb_level)=-speye(T);
     if is_frontier
         R(:,idx.contract)=-shape_unit;
-        append(R,zeros(T,1));
+        append(R,zeros(T,1),"tiebreak_pdel_level_pos");
     else
-        append(R,shape_unit*fixed_target);
+        append(R,shape_unit*fixed_target,"tiebreak_pdel_level_pos");
     end
     R=sparse(T,nvar); R(:,idx.pdel)=-speye(T); R(:,idx.tb_level)=-speye(T);
     if is_frontier
         R(:,idx.contract)=shape_unit;
-        append(R,zeros(T,1));
+        append(R,zeros(T,1),"tiebreak_pdel_level_neg");
     else
-        append(R,-shape_unit*fixed_target);
+        append(R,-shape_unit*fixed_target,"tiebreak_pdel_level_neg");
     end
 end
 if ~isempty(idx.tb_delta)
@@ -271,9 +292,9 @@ if ~isempty(idx.tb_delta)
     R(:,idx.tb_delta)=-speye(T-1);
     if is_frontier
         R(:,idx.contract)=-dshape_unit;
-        append(R,zeros(T-1,1));
+        append(R,zeros(T-1,1),"tiebreak_pdel_delta_pos");
     else
-        append(R,dshape_unit*fixed_target);
+        append(R,dshape_unit*fixed_target,"tiebreak_pdel_delta_pos");
     end
     R=sparse(T-1,nvar);
     R(:,idx.pdel(2:end))=-speye(T-1);
@@ -281,9 +302,9 @@ if ~isempty(idx.tb_delta)
     R(:,idx.tb_delta)=-speye(T-1);
     if is_frontier
         R(:,idx.contract)=dshape_unit;
-        append(R,zeros(T-1,1));
+        append(R,zeros(T-1,1),"tiebreak_pdel_delta_neg");
     else
-        append(R,-dshape_unit*fixed_target);
+        append(R,-dshape_unit*fixed_target,"tiebreak_pdel_delta_neg");
     end
 end
 if ~isempty(idx.tb_curt_delta)
@@ -291,41 +312,37 @@ if ~isempty(idx.tb_curt_delta)
     R(:,idx.curt(2:end))=speye(T-1);
     R(:,idx.curt(1:end-1))=R(:,idx.curt(1:end-1))-speye(T-1);
     R(:,idx.tb_curt_delta)=-speye(T-1);
-    append(R,zeros(T-1,1));
+    append(R,zeros(T-1,1),"tiebreak_curt_delta_pos");
     R=sparse(T-1,nvar);
     R(:,idx.curt(2:end))=-speye(T-1);
     R(:,idx.curt(1:end-1))=R(:,idx.curt(1:end-1))+speye(T-1);
     R(:,idx.tb_curt_delta)=-speye(T-1);
-    append(R,zeros(T-1,1));
+    append(R,zeros(T-1,1),"tiebreak_curt_delta_neg");
 end
 
 % Storage charge/discharge power and energy bounds include existing assets.
-storage_bounds(idx.bch,idx.bdis,idx.bsoc,idx.bP,idx.bE,state.bess.P_MW,state.bess.E_MWh, ...
+storage_bounds("system_bess",idx.bch,idx.bdis,idx.bsoc,idx.bP,idx.bE,state.bess.P_MW,state.bess.E_MWh, ...
     cost.bess.duration_min_h,cost.bess.duration_max_h);
-storage_bounds(idx.vch,idx.vdis,idx.vsoc,idx.vP,idx.vE,state.vrb.P_MW,state.vrb.E_MWh, ...
+storage_bounds("vrb",idx.vch,idx.vdis,idx.vsoc,idx.vP,idx.vE,state.vrb.P_MW,state.vrb.E_MWh, ...
     cost.vrb.duration_min_h,cost.vrb.duration_max_h);
 if h2_available
-    simple_cap(idx.hel,idx.helP,state.h2.el_P_MW);
-    simple_cap(idx.hgen,idx.hgenP,state.h2.gen_P_MW);
-    simple_cap(idx.hsoc,idx.hE,state.h2.store_MWh);
+    simple_cap("h2_electrolyzer",idx.hel,idx.helP,state.h2.el_P_MW);
+    simple_cap("h2_generator",idx.hgen,idx.hgenP,state.h2.gen_P_MW);
+    simple_cap("h2_storage",idx.hsoc,idx.hE,state.h2.store_MWh);
     if isfield(cfg,'h2_p2p') && isfield(cfg.h2_p2p,'min_duration_h')
         mh = cfg.h2_p2p.min_duration_h;
         if isfield(cfg.h2_p2p,'enforce_min_charge_duration') && cfg.h2_p2p.enforce_min_charge_duration
-            row=sparse(1,nvar);
-            row(idx.helP)=mh*cost.h2.eta_el;
-            row(idx.hE)=-1;
-            append(row,state.h2.store_MWh-mh*cost.h2.eta_el*state.h2.el_P_MW);
+            row = sparse_row([idx.helP idx.hE], [mh*cost.h2.eta_el -1]);
+            append(row,state.h2.store_MWh-mh*cost.h2.eta_el*state.h2.el_P_MW,"h2_min_charge_duration");
         end
         if isfield(cfg.h2_p2p,'enforce_min_discharge_duration') && cfg.h2_p2p.enforce_min_discharge_duration
-            row=sparse(1,nvar);
-            row(idx.hgenP)=mh;
-            row(idx.hE)=-cost.h2.eta_gen;
-            append(row,cost.h2.eta_gen*state.h2.store_MWh-mh*state.h2.gen_P_MW);
+            row = sparse_row([idx.hgenP idx.hE], [mh -cost.h2.eta_gen]);
+            append(row,cost.h2.eta_gen*state.h2.store_MWh-mh*state.h2.gen_P_MW,"h2_min_discharge_duration");
         end
     end
 end
 if cfg.p2h.enabled
-    simple_cap(idx.p2h,idx.p2hP,0);
+    simple_cap("p2h",idx.p2h,idx.p2hP,0);
 end
 if P.n > 0
     site_bounds();
@@ -334,62 +351,97 @@ logstage("bounds");
 
 % Mutually exclusive site/turbine/package development fractions.
 for s = reshape(P.site_rows,1,[])
-    row=sparse(1,nvar);
-    row(idx.x(P.site_idx==s))=1;
-    append(row,1-state.used_frac_by_site(s));
+    site_cols = idx.x(P.site_idx==s);
+    row = sparse_row(site_cols, ones(numel(site_cols),1));
+    append(row,1-state.used_frac_by_site(s),"site_development_share");
 end
 
 % Delivery-quality constraints.
 if delivery_mode == "coverage"
-    row=sparse(1,nvar); row(idx.pdel)=-1/annual_scale;
-    if cfg.delivery.diagnostic_slack, row(idx.slack_delivery)=-1/annual_scale; end
-    if is_frontier, row(idx.contract)=1/annual_scale; append(row,0); else, append(row,-fixed_target/annual_scale); end
-    row=sparse(1,nvar); row(idx.pdel)=1/annual_scale;
-    if cfg.delivery.diagnostic_slack, row(idx.slack_excess)=-1/annual_scale; end
-    if is_frontier, row(idx.contract)=(-1-cfg.delivery.max_excess_frac)/annual_scale; append(row,0);
-    else, append(row,(1+cfg.delivery.max_excess_frac)*fixed_target/annual_scale); end
-    row=sparse(1,nvar); row(idx.credit)=-1/annual_scale;
-    if cfg.delivery.diagnostic_slack, row(idx.slack_credit)=-1/annual_scale; end
-    if is_frontier, row(idx.contract)=cfg.delivery.min_shape_coverage/annual_scale; append(row,0);
-    else, append(row,-cfg.delivery.min_shape_coverage*fixed_target/annual_scale); end
+    [cols, vals] = row_terms(idx.pdel, -ones(numel(idx.pdel),1)/annual_scale);
+    if cfg.delivery.diagnostic_slack, [cols, vals] = add_terms(cols, vals, idx.slack_delivery, -1/annual_scale); end
+    if is_frontier
+        [cols, vals] = add_terms(cols, vals, idx.contract, 1/annual_scale);
+        append(sparse_row(cols, vals), 0,"coverage_delivery_min");
+    else
+        append(sparse_row(cols, vals), -fixed_target/annual_scale,"coverage_delivery_min");
+    end
+
+    [cols, vals] = row_terms(idx.pdel, ones(numel(idx.pdel),1)/annual_scale);
+    if cfg.delivery.diagnostic_slack, [cols, vals] = add_terms(cols, vals, idx.slack_excess, -1/annual_scale); end
+    if is_frontier
+        [cols, vals] = add_terms(cols, vals, idx.contract, (-1-cfg.delivery.max_excess_frac)/annual_scale);
+        append(sparse_row(cols, vals), 0,"coverage_delivery_max");
+    else
+        append(sparse_row(cols, vals), (1+cfg.delivery.max_excess_frac)*fixed_target/annual_scale,"coverage_delivery_max");
+    end
+
+    [cols, vals] = row_terms(idx.credit, -ones(numel(idx.credit),1)/annual_scale);
+    if cfg.delivery.diagnostic_slack, [cols, vals] = add_terms(cols, vals, idx.slack_credit, -1/annual_scale); end
+    if is_frontier
+        [cols, vals] = add_terms(cols, vals, idx.contract, cfg.delivery.min_shape_coverage/annual_scale);
+        append(sparse_row(cols, vals), 0,"coverage_credit_min");
+    else
+        append(sparse_row(cols, vals), -cfg.delivery.min_shape_coverage*fixed_target/annual_scale,"coverage_credit_min");
+    end
 elseif delivery_mode == "monthly_band" || delivery_mode == "monthly_hourly_band" || delivery_mode == "monthly_hourly_band_asymmetric"
     epsE = cfg.delivery.annual_energy_tolerance;
     deltaM = cfg.delivery.monthly_band_delta;
     month_id = month_index();
 
     % Annual energy close to the contract target.
-    row=sparse(1,nvar); row(idx.pdel)=-1/annual_scale;
-    if cfg.delivery.diagnostic_slack, row(idx.slack_annual_low)=-1/annual_scale; end
-    if is_frontier, row(idx.contract)=(1-epsE)/annual_scale; append(row,0);
-    else, append(row,-(1-epsE)*fixed_target/annual_scale); end
+    [cols, vals] = row_terms(idx.pdel, -ones(numel(idx.pdel),1)/annual_scale);
+    if cfg.delivery.diagnostic_slack, [cols, vals] = add_terms(cols, vals, idx.slack_annual_low, -1/annual_scale); end
+    if is_frontier
+        [cols, vals] = add_terms(cols, vals, idx.contract, (1-epsE)/annual_scale);
+        append(sparse_row(cols, vals), 0,"delivery_annual_low");
+    else
+        append(sparse_row(cols, vals), -(1-epsE)*fixed_target/annual_scale,"delivery_annual_low");
+    end
 
-    row=sparse(1,nvar); row(idx.pdel)=1/annual_scale;
-    if cfg.delivery.diagnostic_slack, row(idx.slack_annual_high)=-1/annual_scale; end
-    if is_frontier, row(idx.contract)=-(1+epsE)/annual_scale; append(row,0);
-    else, append(row,(1+epsE)*fixed_target/annual_scale); end
+    [cols, vals] = row_terms(idx.pdel, ones(numel(idx.pdel),1)/annual_scale);
+    if cfg.delivery.diagnostic_slack, [cols, vals] = add_terms(cols, vals, idx.slack_annual_high, -1/annual_scale); end
+    if is_frontier
+        [cols, vals] = add_terms(cols, vals, idx.contract, -(1+epsE)/annual_scale);
+        append(sparse_row(cols, vals), 0,"delivery_annual_high");
+    else
+        append(sparse_row(cols, vals), (1+epsE)*fixed_target/annual_scale,"delivery_annual_high");
+    end
 
     % Monthly shaped-delivery energy band.
     for mm = 1:12
         ixm = find(month_id == mm);
         shape_share_m = sum(shape_unit(ixm));
 
-        row=sparse(1,nvar); row(idx.pdel(ixm))=-1/annual_scale;
-        if cfg.delivery.diagnostic_slack, row(idx.slack_month_low(mm))=-1/annual_scale; end
-        if is_frontier, row(idx.contract)=(1-deltaM)*shape_share_m/annual_scale; append(row,0);
-        else, append(row,-(1-deltaM)*shape_share_m*fixed_target/annual_scale); end
+        [cols, vals] = row_terms(idx.pdel(ixm), -ones(numel(ixm),1)/annual_scale);
+        if cfg.delivery.diagnostic_slack, [cols, vals] = add_terms(cols, vals, idx.slack_month_low(mm), -1/annual_scale); end
+        if is_frontier
+            [cols, vals] = add_terms(cols, vals, idx.contract, (1-deltaM)*shape_share_m/annual_scale);
+            append(sparse_row(cols, vals), 0,"delivery_month_low");
+        else
+            append(sparse_row(cols, vals), -(1-deltaM)*shape_share_m*fixed_target/annual_scale,"delivery_month_low");
+        end
 
-        row=sparse(1,nvar); row(idx.pdel(ixm))=1/annual_scale;
-        if cfg.delivery.diagnostic_slack, row(idx.slack_month_high(mm))=-1/annual_scale; end
-        if is_frontier, row(idx.contract)=-(1+deltaM)*shape_share_m/annual_scale; append(row,0);
-        else, append(row,(1+deltaM)*shape_share_m*fixed_target/annual_scale); end
+        [cols, vals] = row_terms(idx.pdel(ixm), ones(numel(ixm),1)/annual_scale);
+        if cfg.delivery.diagnostic_slack, [cols, vals] = add_terms(cols, vals, idx.slack_month_high(mm), -1/annual_scale); end
+        if is_frontier
+            [cols, vals] = add_terms(cols, vals, idx.contract, -(1+deltaM)*shape_share_m/annual_scale);
+            append(sparse_row(cols, vals), 0,"delivery_month_high");
+        else
+            append(sparse_row(cols, vals), (1+deltaM)*shape_share_m*fixed_target/annual_scale,"delivery_month_high");
+        end
     end
 
     % Keep shape coverage as a diagnostic by default; enforce only when requested.
     if isfield(cfg.delivery,'enforce_shape_coverage_in_monthly_band') && cfg.delivery.enforce_shape_coverage_in_monthly_band
-        row=sparse(1,nvar); row(idx.credit)=-1/annual_scale;
-        if cfg.delivery.diagnostic_slack, row(idx.slack_credit)=-1/annual_scale; end
-        if is_frontier, row(idx.contract)=cfg.delivery.min_shape_coverage/annual_scale; append(row,0);
-        else, append(row,-cfg.delivery.min_shape_coverage*fixed_target/annual_scale); end
+        [cols, vals] = row_terms(idx.credit, -ones(numel(idx.credit),1)/annual_scale);
+        if cfg.delivery.diagnostic_slack, [cols, vals] = add_terms(cols, vals, idx.slack_credit, -1/annual_scale); end
+        if is_frontier
+            [cols, vals] = add_terms(cols, vals, idx.contract, cfg.delivery.min_shape_coverage/annual_scale);
+            append(sparse_row(cols, vals), 0,"delivery_credit_min");
+        else
+            append(sparse_row(cols, vals), -cfg.delivery.min_shape_coverage*fixed_target/annual_scale,"delivery_credit_min");
+        end
     end
 
     if delivery_mode == "monthly_hourly_band" || delivery_mode == "monthly_hourly_band_asymmetric"
@@ -408,18 +460,18 @@ elseif delivery_mode == "monthly_band" || delivery_mode == "monthly_hourly_band"
         if cfg.delivery.diagnostic_slack, R(:,idx.slack_hour_low)=-speye(T)/hourly_scale; end
         if is_frontier
             R(:,idx.contract)=(1-deltaLow)*shape_unit/hourly_scale;
-            append(R,zeros(T,1));
+            append(R,zeros(T,1),"delivery_hour_low");
         else
-            append(R,-(1-deltaLow)*fixed_target*shape_unit/hourly_scale);
+            append(R,-(1-deltaLow)*fixed_target*shape_unit/hourly_scale,"delivery_hour_low");
         end
 
         R=sparse(T,nvar); R(:,idx.pdel)=speye(T)/hourly_scale;
         if cfg.delivery.diagnostic_slack, R(:,idx.slack_hour_high)=-speye(T)/hourly_scale; end
         if is_frontier
             R(:,idx.contract)=-(1+deltaUp)*shape_unit/hourly_scale;
-            append(R,zeros(T,1));
+            append(R,zeros(T,1),"delivery_hour_high");
         else
-            append(R,(1+deltaUp)*fixed_target*shape_unit/hourly_scale);
+            append(R,(1+deltaUp)*fixed_target*shape_unit/hourly_scale,"delivery_hour_high");
         end
     end
 elseif delivery_mode == "hourly_band"
@@ -428,49 +480,65 @@ elseif delivery_mode == "hourly_band"
     hourly_scale = max(max(fixed_target*shape_unit),1);
 
     % Annual energy remains close to the contract target.
-    row=sparse(1,nvar); row(idx.pdel)=-1/annual_scale;
-    if cfg.delivery.diagnostic_slack, row(idx.slack_annual_low)=-1/annual_scale; end
-    if is_frontier, row(idx.contract)=(1-epsE)/annual_scale; append(row,0);
-    else, append(row,-(1-epsE)*fixed_target/annual_scale); end
+    [cols, vals] = row_terms(idx.pdel, -ones(numel(idx.pdel),1)/annual_scale);
+    if cfg.delivery.diagnostic_slack, [cols, vals] = add_terms(cols, vals, idx.slack_annual_low, -1/annual_scale); end
+    if is_frontier
+        [cols, vals] = add_terms(cols, vals, idx.contract, (1-epsE)/annual_scale);
+        append(sparse_row(cols, vals), 0,"delivery_annual_low");
+    else
+        append(sparse_row(cols, vals), -(1-epsE)*fixed_target/annual_scale,"delivery_annual_low");
+    end
 
-    row=sparse(1,nvar); row(idx.pdel)=1/annual_scale;
-    if cfg.delivery.diagnostic_slack, row(idx.slack_annual_high)=-1/annual_scale; end
-    if is_frontier, row(idx.contract)=-(1+epsE)/annual_scale; append(row,0);
-    else, append(row,(1+epsE)*fixed_target/annual_scale); end
+    [cols, vals] = row_terms(idx.pdel, ones(numel(idx.pdel),1)/annual_scale);
+    if cfg.delivery.diagnostic_slack, [cols, vals] = add_terms(cols, vals, idx.slack_annual_high, -1/annual_scale); end
+    if is_frontier
+        [cols, vals] = add_terms(cols, vals, idx.contract, -(1+epsE)/annual_scale);
+        append(sparse_row(cols, vals), 0,"delivery_annual_high");
+    else
+        append(sparse_row(cols, vals), (1+epsE)*fixed_target/annual_scale,"delivery_annual_high");
+    end
 
     % Hourly shaped-delivery band: Pdel(t) within Pshape(t)*(1 +/- deltaH).
     R=sparse(T,nvar); R(:,idx.pdel)=-speye(T)/hourly_scale;
     if cfg.delivery.diagnostic_slack, R(:,idx.slack_hour_low)=-speye(T)/hourly_scale; end
     if is_frontier
         R(:,idx.contract)=(1-deltaH)*shape_unit/hourly_scale;
-        append(R,zeros(T,1));
+        append(R,zeros(T,1),"delivery_hour_low");
     else
-        append(R,-(1-deltaH)*fixed_target*shape_unit/hourly_scale);
+        append(R,-(1-deltaH)*fixed_target*shape_unit/hourly_scale,"delivery_hour_low");
     end
     R=sparse(T,nvar); R(:,idx.pdel)=speye(T)/hourly_scale;
     if cfg.delivery.diagnostic_slack, R(:,idx.slack_hour_high)=-speye(T)/hourly_scale; end
     if is_frontier
         R(:,idx.contract)=-(1+deltaH)*shape_unit/hourly_scale;
-        append(R,zeros(T,1));
+        append(R,zeros(T,1),"delivery_hour_high");
     else
-        append(R,(1+deltaH)*fixed_target*shape_unit/hourly_scale);
+        append(R,(1+deltaH)*fixed_target*shape_unit/hourly_scale,"delivery_hour_high");
     end
 end
 
 gamma_curt = cfg.delivery.max_curtailment_frac;
-curt_cols = [idx.curt(:); idx.site_curt(:); idx.x(:)];
-curt_vals = [ones(numel(idx.curt),1); ones(numel(idx.site_curt),1); -gamma_curt * P.raw_MWh(:)];
+% Substitute implicit site_curt into the annual curtailment cap:
+% system_curt + sum(raw*x - pgrid - site_ch + site_dis)
+% - gamma*(fixed_raw + raw*x) <= -fixed_project_curt + diagnostic_slack.
+curt_cols = [idx.curt(:); idx.x(:); idx.pgrid(:); idx.site_ch(:); idx.site_dis(:)];
+curt_vals = [ones(numel(idx.curt),1); (1-gamma_curt) * P.raw_MWh(:); ...
+    -ones(numel(idx.pgrid),1); -ones(numel(idx.site_ch),1); ones(numel(idx.site_dis),1)];
 if cfg.delivery.diagnostic_slack
     curt_cols = [curt_cols; idx.slack_curtail];
     curt_vals = [curt_vals; -1];
 end
-row = sparse(ones(numel(curt_cols),1), curt_cols, curt_vals/annual_scale, 1, nvar);
-append(row,(gamma_curt*state.fixed_raw_MWh-state.fixed_project_curt_MWh)/annual_scale);
+row = sparse(ones(numel(curt_cols),1), curt_cols, curt_vals/curtailment_scale, 1, nvar);
+append(row,(gamma_curt*state.fixed_raw_MWh-state.fixed_project_curt_MWh)/curtailment_scale,"annual_curtailment_cap");
 
 if cfg.p2h.enabled
-    row=sparse(1,nvar); row(idx.p2h)=1/annual_scale;
-    if is_frontier, row(idx.contract)=-cfg.p2h.market_cap_frac_of_target/annual_scale; append(row,0);
-    else, append(row,cfg.p2h.market_cap_frac_of_target*fixed_target/annual_scale); end
+    [cols, vals] = row_terms(idx.p2h, ones(numel(idx.p2h),1)/annual_scale);
+    if is_frontier
+        [cols, vals] = add_terms(cols, vals, idx.contract, -cfg.p2h.market_cap_frac_of_target/annual_scale);
+        append(sparse_row(cols, vals), 0,"p2h_market_cap");
+    else
+        append(sparse_row(cols, vals), cfg.p2h.market_cap_frac_of_target*fixed_target/annual_scale,"p2h_market_cap");
+    end
 end
 logstage("annual constraints");
 
@@ -478,8 +546,12 @@ fixed_cost = state.fixed_wind_annual_cost_USDyr + state.fixed_project_bess_annua
     state.bess.annual_cost_USDyr + state.vrb.annual_cost_USDyr + state.h2.annual_cost_USDyr;
 if is_frontier
     assert(isfinite(threshold),'Frontier threshold is required.');
-    row=sparse(1,nvar); row(:)=f_engineering/cost_scale; row(idx.contract)=row(idx.contract)-threshold/cost_scale;
-    append(row,-fixed_cost/cost_scale);
+    nzf = find(f_engineering ~= 0);
+    cols = nzf(:);
+    vals = f_engineering(nzf)/cost_scale;
+    [cols, vals] = add_terms(cols, vals, idx.contract, -threshold/cost_scale);
+    row = sparse_row(cols, vals);
+    append(row,-fixed_cost/cost_scale,"frontier_lcoe_threshold");
     % Economic-boundary objective is strictly maximum contract energy.
     % Engineering cost appears only in the threshold constraint.
     fsolve = zeros(nvar,1); fsolve(idx.contract)=-1;
@@ -491,11 +563,32 @@ A = vertcat(A_blocks{:});
 b = vertcat(b_blocks{:});
 lp_size = struct('nvar',nvar, ...
     'Aeq_rows',size(Aeq,1),'Aeq_cols',size(Aeq,2),'Aeq_nnz',nnz(Aeq), ...
-    'A_rows',size(A,1),'A_cols',size(A,2),'A_nnz',nnz(A));
+    'A_rows',size(A,1),'A_cols',size(A,2),'A_nnz',nnz(A), ...
+    'delivery_scale_MWh',delivery_scale,'curtailment_scale_MWh',curtailment_scale, ...
+    'cost_scale_USD',cost_scale);
+lp_scaling = lp_matrix_diagnostics(Aeq,A,fsolve,cfg,Aeq_block_defs,A_blocks,A_block_labels,idx);
+lp_size.matrix_min_abs = lp_scaling.matrix_min_abs;
+lp_size.matrix_max_abs = lp_scaling.matrix_max_abs;
+lp_size.matrix_coeff_range = lp_scaling.matrix_coeff_range;
+lp_size.matrix_tiny_coeff_count = lp_scaling.matrix_tiny_coeff_count;
+lp_size.objective_coeff_range = lp_scaling.objective_coeff_range;
 if cfg.run.verbose
     fprintf('[LPSize] %s %d nvar=%d Aeq=%dx%d nnzAeq=%d A=%dx%d nnzA=%d\n', ...
         char(prov_name), year, lp_size.nvar, lp_size.Aeq_rows, lp_size.Aeq_cols, lp_size.Aeq_nnz, ...
         lp_size.A_rows, lp_size.A_cols, lp_size.A_nnz);
+    if lp_scaling.enabled
+        fprintf('[LPScale] %s %d matrix_min=%.3g matrix_max=%.3g range=%.3g tiny<%.1g=%d obj_range=%.3g\n', ...
+            char(prov_name), year, lp_scaling.matrix_min_abs, lp_scaling.matrix_max_abs, ...
+            lp_scaling.matrix_coeff_range, lp_scaling.matrix_tiny_coeff_tol, ...
+            lp_scaling.matrix_tiny_coeff_count, lp_scaling.objective_coeff_range);
+        if lp_scaling.warn_large_range
+            fprintf('[LPScaleWarning] %s %d coefficient range %.3g exceeds %.3g\n', ...
+                char(prov_name), year, lp_scaling.matrix_coeff_range, lp_scaling.matrix_warn_range);
+        end
+        print_top_tiny_groups("A", lp_scaling.A_blocks, 8);
+        print_top_tiny_groups("Aeq", lp_scaling.Aeq_blocks, 5);
+        print_top_tiny_groups("objective", lp_scaling.objective_blocks, 8);
+    end
 end
 logstage("assembled");
 cfgsolve=cfg;
@@ -548,9 +641,35 @@ result = package_result(z,solver);
             fprintf('Rev04 %s %d: %s %.2fs\n',char(prov_name),year,label,toc(clock0));
         end
     end
-    function append(R,rhs)
+    function append(R,rhs,label)
+        if nargin < 3 || strlength(string(label)) == 0
+            label = "unlabeled";
+        end
         A_blocks{end+1,1}=R;
         b_blocks{end+1,1}=rhs;
+        A_block_labels(end+1,1)=string(label);
+    end
+    function record_aeq_block(label,start_row,end_row)
+        if end_row < start_row
+            return
+        end
+        Aeq_block_defs(end+1).label = string(label);
+        Aeq_block_defs(end).start_row = start_row;
+        Aeq_block_defs(end).end_row = end_row;
+    end
+    function [cols, vals] = row_terms(cols0, vals0)
+        cols = cols0(:);
+        vals = vals0(:);
+    end
+    function [cols, vals] = add_terms(cols, vals, cols1, vals1)
+        cols = [cols(:); cols1(:)];
+        vals = [vals(:); vals1(:)];
+    end
+    function row = sparse_row(cols, vals)
+        cols = cols(:);
+        vals = vals(:);
+        keep = vals ~= 0;
+        row = sparse(ones(nnz(keep),1), cols(keep), vals(keep), 1, nvar);
     end
     function log_file = make_solver_log_file(stage)
         log_file = "";
@@ -581,17 +700,6 @@ result = package_result(z,solver);
         if isfield(cfg,'project_bess') && isfield(cfg.project_bess,name)
             v = cfg.project_bess.(name);
         end
-    end
-    function [R,rhs] = site_energy_balance()
-        nt = P.n*T;
-        rr = (1:nt)';
-        xcols = repelem(idx.x(:), T);
-        xcols = xcols(:);
-        raw = double(P.raw_profile_MW(:));
-        R = sparse([rr; rr; rr; rr; rr], ...
-            [idx.pgrid(:); idx.site_ch(:); idx.site_curt(:); idx.site_dis(:); xcols], ...
-            [ones(nt,1); ones(nt,1); ones(nt,1); -ones(nt,1); -raw], nt, nvar);
-        rhs = zeros(nt,1);
     end
     function [R,rhs] = site_soc_balance()
         nt = P.n*T;
@@ -628,27 +736,45 @@ result = package_result(z,solver);
         raw_by_hour = double(P.raw_profile_MW(:));
 
         R = sparse([rr; rr], [idx.site_ch(:); capP_cols], [ones(nt,1); -ones(nt,1)], nt, nvar);
-        append(R, zeros(nt,1));
+        append(R, zeros(nt,1),"site_charge_power_cap");
         R = sparse([rr; rr], [idx.site_dis(:); capP_cols], [ones(nt,1); -ones(nt,1)], nt, nvar);
-        append(R, zeros(nt,1));
+        append(R, zeros(nt,1),"site_discharge_power_cap");
         R = sparse([rr; rr], [idx.site_soc(:); capE_cols], [ones(nt,1); -ones(nt,1)], nt, nvar);
-        append(R, zeros(nt,1));
+        append(R, zeros(nt,1),"site_soc_energy_cap");
 
-        % Preserve the original project LP curtailment bound after scaling by x.
-        R = sparse([rr; rr], [idx.site_curt(:); xcols], [ones(nt,1); -raw_by_hour], nt, nvar);
-        append(R, zeros(nt,1));
+        % Implicit site_curt lower bound: pgrid + charge - discharge <= raw*x.
+        % This preserves site_curt >= 0 from the explicit-curtailment model.
+        raw_scale = ones(nt,1);
+        if scale_site_constraints
+            raw_scale = 1 ./ max(abs(cap_by_hour), 1);
+        end
+        R = sparse([rr; rr; rr; rr], [idx.pgrid(:); idx.site_ch(:); idx.site_dis(:); xcols], ...
+            [raw_scale; raw_scale; -raw_scale; -raw_by_hour.*raw_scale], nt, nvar);
+        append(R, zeros(nt,1),"site_implicit_curtailment_min");
+
+        % Implicit site_curt upper bound: site_dis <= pgrid + site_ch.
+        % This preserves site_curt <= raw*x from the explicit-curtailment model.
+        R = sparse([rr; rr; rr], [idx.site_dis(:); idx.pgrid(:); idx.site_ch(:)], ...
+            [raw_scale; -raw_scale; -raw_scale], nt, nvar);
+        append(R, zeros(nt,1),"site_discharge_requires_grid_or_charge");
 
         rrn = (1:P.n)';
+        power_scale = ones(P.n,1);
+        energy_scale = ones(P.n,1);
+        if scale_site_constraints
+            power_scale = 1 ./ max(abs(P.cap_MW(:)), 1);
+            energy_scale = 1 ./ max(abs(site_bess_energy_max_ratio * P.cap_MW(:)), 1);
+        end
         R = sparse([rrn; rrn], [idx.site_bess_P(:); idx.x(:)], ...
-            [ones(P.n,1); -site_bess_power_max_ratio*P.cap_MW(:)], P.n, nvar);
-        append(R, zeros(P.n,1));
+            [power_scale; -site_bess_power_max_ratio*P.cap_MW(:).*power_scale], P.n, nvar);
+        append(R, zeros(P.n,1),"site_bess_power_ratio");
         R = sparse([rrn; rrn], [idx.site_bess_E(:); idx.x(:)], ...
-            [ones(P.n,1); -site_bess_energy_max_ratio*P.cap_MW(:)], P.n, nvar);
-        append(R, zeros(P.n,1));
+            [energy_scale; -site_bess_energy_max_ratio*P.cap_MW(:).*energy_scale], P.n, nvar);
+        append(R, zeros(P.n,1),"site_bess_energy_ratio");
 
         if logical(get_project_bess_opt('enforce_max_cycles_per_day', false))
             [Rcyc,bcyc] = site_cycle_bounds();
-            append(Rcyc, bcyc);
+            append(Rcyc, bcyc,"site_max_cycles_per_day");
         end
 
         pg = reshape(idx.pgrid, T, P.n);
@@ -659,24 +785,32 @@ result = package_result(z,solver);
             pg_prev = pg(1:end-1,:);
             ramp_x = repelem(P.ramp_limit_pu_per_h(:).*P.cap_MW(:), T-1); ramp_x = ramp_x(:);
             ramp_xcols = repelem(idx.x(:), T-1); ramp_xcols = ramp_xcols(:);
+            ramp_scale = ones(nr,1);
+            if scale_site_constraints
+                ramp_scale = 1 ./ max(abs(ramp_x), 1);
+            end
             R = sparse([rrr; rrr; rrr], [pg_now(:); pg_prev(:); ramp_xcols], ...
-                [ones(nr,1); -ones(nr,1); -ramp_x], nr, nvar);
-            append(R, zeros(nr,1));
+                [ramp_scale; -ramp_scale; -ramp_x.*ramp_scale], nr, nvar);
+            append(R, zeros(nr,1),"site_grid_ramp_up");
             R = sparse([rrr; rrr; rrr], [pg_prev(:); pg_now(:); ramp_xcols], ...
-                [ones(nr,1); -ones(nr,1); -ramp_x], nr, nvar);
-            append(R, zeros(nr,1));
+                [ramp_scale; -ramp_scale; -ramp_x.*ramp_scale], nr, nvar);
+            append(R, zeros(nr,1),"site_grid_ramp_down");
         end
 
         cols = [idx.pgrid(:); xcols];
-        vals = [ones(nt,1); -cap_by_hour];
+        cap_scale = ones(nt,1);
+        if scale_site_constraints
+            cap_scale = 1 ./ max(abs(cap_by_hour), 1);
+        end
+        vals = [cap_scale; -cap_by_hour.*cap_scale];
         rows = [rr; rr];
         if allow_grid_output_above_wind_capacity
             cols = [cols; capP_cols];
-            vals = [vals; -ones(nt,1)];
+            vals = [vals; -cap_scale];
             rows = [rows; rr];
         end
         R = sparse(rows, cols, vals, nt, nvar);
-        append(R, zeros(nt,1));
+        append(R, zeros(nt,1),"site_grid_capacity");
     end
     function [R,rhs] = site_cycle_bounds()
         closure_h = max(1, min(T, round(double(get_project_bess_opt('daily_closure_h', 24)))));
@@ -825,19 +959,26 @@ result = package_result(z,solver);
         end
         R(:,soc)=R(:,soc)-sparse(1:T,prev,ones(T,1),T,T);
     end
-    function storage_bounds(ch,dis,soc,padd,eadd,p0,e0,dmin,dmax)
-        R=sparse(T,nvar); R(:,ch)=speye(T); R(:,padd)=-ones(T,1); append(R,p0*ones(T,1));
-        R=sparse(T,nvar); R(:,dis)=speye(T); R(:,padd)=-ones(T,1); append(R,p0*ones(T,1));
-        R=sparse(T,nvar); R(:,soc)=speye(T); R(:,eadd)=-ones(T,1); append(R,e0*ones(T,1));
-        row=sparse(1,nvar); row(padd)=dmin; row(eadd)=-1; append(row,e0-dmin*p0);
-        row=sparse(1,nvar); row(eadd)=1; row(padd)=-dmax; append(row,dmax*p0-e0);
+    function storage_bounds(label,ch,dis,soc,padd,eadd,p0,e0,dmin,dmax)
+        label = string(label);
+        R=sparse(T,nvar); R(:,ch)=speye(T); R(:,padd)=-ones(T,1); append(R,p0*ones(T,1),label+"_charge_power_cap");
+        R=sparse(T,nvar); R(:,dis)=speye(T); R(:,padd)=-ones(T,1); append(R,p0*ones(T,1),label+"_discharge_power_cap");
+        R=sparse(T,nvar); R(:,soc)=speye(T); R(:,eadd)=-ones(T,1); append(R,e0*ones(T,1),label+"_soc_energy_cap");
+        append(sparse_row([padd eadd], [dmin -1]), e0-dmin*p0,label+"_duration_min");
+        append(sparse_row([eadd padd], [1 -dmax]), dmax*p0-e0,label+"_duration_max");
     end
-    function simple_cap(flow,capadd,cap0)
-        R=sparse(T,nvar); R(:,flow)=speye(T); R(:,capadd)=-ones(T,1); append(R,cap0*ones(T,1));
+    function simple_cap(label,flow,capadd,cap0)
+        label = string(label);
+        R=sparse(T,nvar); R(:,flow)=speye(T); R(:,capadd)=-ones(T,1); append(R,cap0*ones(T,1),label+"_capacity");
     end
     function out=package_result(zv,sol)
         out=struct(); out.solver=sol; out.mode=mode; out.province=string(prov_name); out.year=year;
         out.lp_size = lp_size;
+        out.lp_scaling = lp_scaling;
+        out.solver_feasibility_tol = solver_field(cfg,'feasibility_tol',1e-6);
+        out.solver_optimality_tol = solver_field(cfg,'optimality_tol',1e-6);
+        out.solver_acceptance_tol_MW = solver_field(cfg,'acceptance_tol_MW',1e-2);
+        out.solver_acceptance_tol_frac = solver_field(cfg,'acceptance_tol_frac',1e-5);
         out.solver_status = string(sol.status);
         out.solver_runtime_s = NaN;
         out.solver_params_used = struct();
@@ -874,12 +1015,15 @@ result = package_result(z,solver);
         site_ch_mat = reshape(zv(idx.site_ch), T, P.n);
         site_dis_mat = reshape(zv(idx.site_dis), T, P.n);
         site_soc_mat = reshape(zv(idx.site_soc), T, P.n);
-        site_curt_mat = reshape(zv(idx.site_curt), T, P.n);
+        raw_package_mat = double(P.raw_profile_MW);
+        implicit_site_curt_mat = raw_package_mat .* out.x(:)' - pgrid_mat - site_ch_mat + site_dis_mat;
+        site_curt_mat = max(implicit_site_curt_mat, 0);
         out.pgrid_MW = pgrid_mat;
         out.site_ch_MW = site_ch_mat;
         out.site_dis_MW = site_dis_mat;
         out.site_soc_MWh = site_soc_mat;
         out.site_curt_MW = site_curt_mat;
+        out.site_curt_implicit_negative_violation_max_MW = max([0; -implicit_site_curt_mat(:)]);
         out.site_bess_P_add_MW = zv(idx.site_bess_P);
         out.site_bess_E_add_MWh = zv(idx.site_bess_E);
         out.grid_dispatch_profile_MW = sum(pgrid_mat, 2);
@@ -1031,6 +1175,9 @@ result = package_result(z,solver);
         out.site_curtailment_bound_violation_max_MW = 0;
         if P.n > 0
             raw_mat = double(P.raw_profile_MW);
+            implicit_site_curt_mat = raw_mat .* out.x(:)' - out.pgrid_MW - ...
+                out.site_ch_MW + out.site_dis_MW;
+            out.site_curt_implicit_negative_violation_max_MW = max([0; -implicit_site_curt_mat(:)]);
             out.site_energy_balance_max_abs = max(abs(out.pgrid_MW + out.site_ch_MW + ...
                 out.site_curt_MW - out.site_dis_MW - raw_mat .* out.x(:)'), [], 'all');
             soc_prev = site_soc_prev_matrix(out.site_soc_MWh);
@@ -1052,7 +1199,7 @@ result = package_result(z,solver);
             out.site_grid_capacity_violation_max_MW = max([0; out.pgrid_MW(:) - cap_allowed_mat(:)]);
             x_by_hour = repelem(out.x(:), T);
             x_by_hour = x_by_hour(:);
-            out.site_curtailment_bound_violation_max_MW = max([0; out.site_curt_MW(:) - raw_mat(:) .* x_by_hour]);
+            out.site_curtailment_bound_violation_max_MW = max([0; implicit_site_curt_mat(:) - raw_mat(:) .* x_by_hour]);
         end
         out.max_eq_residual=max(abs(Aeq*zv-beq));
         out.max_ineq_residual=max([0;A*zv-b]);
@@ -1234,8 +1381,8 @@ end
 function params = build_gurobi_params(cfg, method, crossover)
 params.OutputFlag = solver_field(cfg,'output_flag',0);
 params.Threads = solver_field(cfg,'threads',0);
-params.FeasibilityTol = solver_field(cfg,'feasibility_tol',1e-7);
-params.OptimalityTol = solver_field(cfg,'optimality_tol',1e-7);
+params.FeasibilityTol = solver_field(cfg,'feasibility_tol',1e-6);
+params.OptimalityTol = solver_field(cfg,'optimality_tol',1e-6);
 params.Method = method;
 params.Crossover = crossover;
 params.NumericFocus = solver_field(cfg,'numeric_focus',1);
@@ -1292,4 +1439,199 @@ v = default_val;
 if isfield(cfg,'solver') && isfield(cfg.solver,field_name) && ~isempty(cfg.solver.(field_name))
     v = cfg.solver.(field_name);
 end
+end
+
+function d = lp_matrix_diagnostics(Aeq,A,f,cfg,Aeq_block_defs,A_blocks,A_block_labels,idx)
+enabled = logical(solver_field(cfg,'matrix_diagnostics',true));
+tiny_tol = solver_field(cfg,'matrix_tiny_coeff_tol',1e-8);
+warn_range = solver_field(cfg,'matrix_warn_range',1e10);
+d = struct('enabled',enabled, ...
+    'matrix_tiny_coeff_tol',tiny_tol, ...
+    'matrix_warn_range',warn_range, ...
+    'matrix_min_abs',NaN, ...
+    'matrix_max_abs',NaN, ...
+    'matrix_coeff_range',NaN, ...
+    'matrix_tiny_coeff_count',NaN, ...
+    'objective_min_abs',NaN, ...
+    'objective_max_abs',NaN, ...
+    'objective_coeff_range',NaN, ...
+    'objective_tiny_coeff_count',NaN, ...
+    'Aeq_blocks',empty_group_stats(), ...
+    'A_blocks',empty_group_stats(), ...
+    'objective_blocks',empty_group_stats(), ...
+    'warn_large_range',false);
+if ~enabled
+    return
+end
+d.Aeq = sparse_coeff_stats(Aeq,tiny_tol);
+d.A = sparse_coeff_stats(A,tiny_tol);
+d.objective = vector_coeff_stats(f,tiny_tol);
+if nargin >= 5 && ~isempty(Aeq_block_defs)
+    d.Aeq_blocks = sparse_row_range_group_stats(Aeq,Aeq_block_defs,tiny_tol);
+end
+if nargin >= 7 && ~isempty(A_blocks)
+    d.A_blocks = sparse_block_group_stats(A_blocks,A_block_labels,tiny_tol);
+end
+if nargin >= 8 && isstruct(idx)
+    d.objective_blocks = vector_index_group_stats(f,idx,tiny_tol);
+end
+mins = [d.Aeq.min_abs; d.A.min_abs];
+maxs = [d.Aeq.max_abs; d.A.max_abs];
+mins = mins(isfinite(mins) & mins > 0);
+maxs = maxs(isfinite(maxs) & maxs > 0);
+if ~isempty(mins)
+    d.matrix_min_abs = min(mins);
+end
+if ~isempty(maxs)
+    d.matrix_max_abs = max(maxs);
+end
+if isfinite(d.matrix_min_abs) && d.matrix_min_abs > 0 && isfinite(d.matrix_max_abs)
+    d.matrix_coeff_range = d.matrix_max_abs / d.matrix_min_abs;
+end
+d.matrix_tiny_coeff_count = d.Aeq.tiny_count + d.A.tiny_count;
+d.objective_min_abs = d.objective.min_abs;
+d.objective_max_abs = d.objective.max_abs;
+d.objective_coeff_range = d.objective.range;
+d.objective_tiny_coeff_count = d.objective.tiny_count;
+d.warn_large_range = isfinite(d.matrix_coeff_range) && d.matrix_coeff_range > warn_range;
+end
+
+function groups = sparse_row_range_group_stats(S,defs,tiny_tol)
+groups = empty_group_stats();
+for i = 1:numel(defs)
+    rows = defs(i).start_row:defs(i).end_row;
+    rows = rows(rows >= 1 & rows <= size(S,1));
+    if isempty(rows)
+        continue
+    end
+    groups = add_group_stats(groups, string(defs(i).label), sparse_coeff_stats(S(rows,:),tiny_tol), numel(rows), 1);
+end
+groups = sort_group_stats(groups);
+end
+
+function groups = sparse_block_group_stats(blocks,labels,tiny_tol)
+groups = empty_group_stats();
+for i = 1:numel(blocks)
+    label = "unlabeled";
+    if numel(labels) >= i && strlength(string(labels(i))) > 0
+        label = string(labels(i));
+    end
+    groups = add_group_stats(groups, label, sparse_coeff_stats(blocks{i},tiny_tol), size(blocks{i},1), 1);
+end
+groups = sort_group_stats(groups);
+end
+
+function groups = vector_index_group_stats(f,idx,tiny_tol)
+groups = empty_group_stats();
+names = fieldnames(idx);
+for i = 1:numel(names)
+    cols = idx.(names{i});
+    if isempty(cols) || ~isnumeric(cols)
+        continue
+    end
+    cols = cols(:);
+    cols = cols(cols >= 1 & cols <= numel(f));
+    if isempty(cols)
+        continue
+    end
+    st = vector_coeff_stats(f(cols),tiny_tol);
+    if st.nnz > 0
+        groups = add_group_stats(groups, string(names{i}), st, numel(cols), 1);
+    end
+end
+groups = sort_group_stats(groups);
+end
+
+function groups = empty_group_stats()
+groups = struct('label',{},'blocks',{},'rows',{},'nnz',{},'tiny_count',{}, ...
+    'min_abs',{},'max_abs',{},'range',{});
+end
+
+function groups = add_group_stats(groups,label,st,row_count,block_count)
+if nargin < 5
+    block_count = 1;
+end
+pos = find([string({groups.label})] == string(label), 1);
+if isempty(pos)
+    pos = numel(groups) + 1;
+    groups(pos).label = string(label);
+    groups(pos).blocks = 0;
+    groups(pos).rows = 0;
+    groups(pos).nnz = 0;
+    groups(pos).tiny_count = 0;
+    groups(pos).min_abs = NaN;
+    groups(pos).max_abs = NaN;
+    groups(pos).range = NaN;
+end
+groups(pos).blocks = groups(pos).blocks + block_count;
+groups(pos).rows = groups(pos).rows + row_count;
+groups(pos).nnz = groups(pos).nnz + st.nnz;
+groups(pos).tiny_count = groups(pos).tiny_count + st.tiny_count;
+if isfinite(st.min_abs) && st.min_abs > 0
+    if ~isfinite(groups(pos).min_abs) || st.min_abs < groups(pos).min_abs
+        groups(pos).min_abs = st.min_abs;
+    end
+end
+if isfinite(st.max_abs) && st.max_abs > 0
+    if ~isfinite(groups(pos).max_abs) || st.max_abs > groups(pos).max_abs
+        groups(pos).max_abs = st.max_abs;
+    end
+end
+if isfinite(groups(pos).min_abs) && groups(pos).min_abs > 0 && isfinite(groups(pos).max_abs)
+    groups(pos).range = groups(pos).max_abs / groups(pos).min_abs;
+end
+end
+
+function groups = sort_group_stats(groups)
+if isempty(groups)
+    return
+end
+[~,ord] = sortrows([-[groups.tiny_count].', [groups.min_abs].']);
+groups = groups(ord);
+end
+
+function print_top_tiny_groups(kind,groups,n)
+if isempty(groups)
+    return
+end
+tiny = [groups.tiny_count];
+if all(tiny == 0)
+    return
+end
+n = min(n,numel(groups));
+fprintf('[LPScaleTinyByBlock] %s top %d by tiny coefficients:\n', char(kind), n);
+for i = 1:n
+    if groups(i).tiny_count <= 0
+        break
+    end
+    fprintf('  %s blocks=%d rows=%d nnz=%d tiny=%d min=%.3g max=%.3g range=%.3g\n', ...
+        char(groups(i).label), groups(i).blocks, groups(i).rows, groups(i).nnz, ...
+        groups(i).tiny_count, groups(i).min_abs, groups(i).max_abs, groups(i).range);
+end
+end
+
+function s = sparse_coeff_stats(S,tiny_tol)
+v = abs(nonzeros(S));
+s = coeff_stats_from_abs(v,tiny_tol);
+s.nnz = nnz(S);
+end
+
+function s = vector_coeff_stats(v,tiny_tol)
+v = abs(v(:));
+v = v(v > 0);
+s = coeff_stats_from_abs(v,tiny_tol);
+s.nnz = numel(v);
+end
+
+function s = coeff_stats_from_abs(v,tiny_tol)
+s = struct('nnz',numel(v),'min_abs',NaN,'max_abs',NaN,'range',NaN,'tiny_count',0);
+if isempty(v)
+    return
+end
+s.min_abs = min(v);
+s.max_abs = max(v);
+if s.min_abs > 0
+    s.range = s.max_abs / s.min_abs;
+end
+s.tiny_count = sum(v < tiny_tol);
 end

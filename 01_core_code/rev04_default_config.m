@@ -3,7 +3,7 @@ function cfg = rev04_default_config()
 
 root = fileparts(mfilename('fullpath'));
 cfg = struct();
-cfg.revision = "rev04_unified_lp_site_bess_gurobi13";
+cfg.revision = "rev04_unified_lp_site_bess_implicit_site_curt_gurobi13";
 cfg.root = root;
 cfg.input_mat = fullfile(root, 'inner_inputs_2016_v3.mat');
 cfg.load_xlsx = fullfile(fileparts(root), 'Data output.xlsx');
@@ -92,8 +92,8 @@ cfg.project_bess.daily_closure_h = 24;
 cfg.project_bess.max_cycles_per_day = 1.0;
 cfg.project_bess.enforce_max_cycles_per_day = false;
 cfg.project_bess.ramp_slack_penalty = 1e7;
-cfg.project_bess.flow_penalty = 1e-3;
-cfg.project_bess.site_vom_USD_per_MWh = 0;
+cfg.project_bess.flow_penalty = 0;
+cfg.project_bess.site_vom_USD_per_MWh = 3.0;
 cfg.project_bess.site_bess_power_max_ratio = 1.0;
 cfg.project_bess.site_bess_energy_max_ratio = cfg.project_bess.duration_h * cfg.project_bess.site_bess_power_max_ratio;
 cfg.project_bess.allow_grid_output_above_wind_capacity = false;
@@ -106,7 +106,7 @@ cfg.storage.bess = struct( ...
     'power_capex_2025_USD_per_MW', 150000, ...
     'energy_capex_2025_USD_per_MWh', 120000, ...
     'FOM_USD_per_MWyr', 2500, ...
-    'VOM_USD_per_MWh', 0.5, ...
+    'VOM_USD_per_MWh', 3.0, ...
     'eta_ch', sqrt(0.90), 'eta_dis', sqrt(0.90), ...
     'duration_min_h', 2, 'duration_max_h', 4, 'closure_h', 24, 'life_year', 15);
 cfg.storage.vrb = struct( ...
@@ -114,7 +114,7 @@ cfg.storage.vrb = struct( ...
     'energy_capex_2025_USD_per_MWh', 150000, ...
     'FOM_USD_per_MWyr', 20000, ...
     'energy_FOM_USD_per_MWhyr', 0, ...
-    'VOM_USD_per_MWh', 1.5, ...
+    'VOM_USD_per_MWh', 3.0, ...
     'eta_ch', sqrt(0.75), 'eta_dis', sqrt(0.75), ...
     'duration_min_h', 6, 'duration_max_h', 72, 'closure_h', 72, 'life_year', 20);
 cfg.storage.h2 = struct( ...
@@ -174,8 +174,8 @@ cfg.solver.name = "gurobi";
 cfg.solver.output_flag = 0;
 cfg.solver.threads = 4;
 cfg.solver.time_limit_s = inf;
-cfg.solver.feasibility_tol = 1e-7;
-cfg.solver.optimality_tol = 1e-7;
+cfg.solver.feasibility_tol = 1e-6;
+cfg.solver.optimality_tol = 1e-6;
 cfg.solver.method = 2;       % Barrier is substantially faster for the hourly LP.
 cfg.solver.crossover = 0;    % An interior solution is sufficient; residuals are checked explicitly.
 cfg.solver.numeric_focus = 1;
@@ -183,14 +183,20 @@ cfg.solver.presolve = -1;
 cfg.solver.predual = -1;
 cfg.solver.presparsify = -1;
 cfg.solver.aggregate = -1;
-cfg.solver.scaleflag = -1;
-cfg.solver.barconvtol = 1e-8;
+cfg.solver.scaleflag = 2;
+cfg.solver.barconvtol = 1e-6;
 cfg.solver.barhomogeneous = -1;
-cfg.solver.pdhg_convtol = 1e-6;
-cfg.solver.pdhg_abstol = 1e-6;
-cfg.solver.pdhg_reltol = 1e-6;
+cfg.solver.pdhg_convtol = 1e-5;
+cfg.solver.pdhg_abstol = 1e-5;
+cfg.solver.pdhg_reltol = 1e-5;
 cfg.solver.pdhg_iterlimit = inf;
 cfg.solver.pdhg_gpu = 0;
+cfg.solver.acceptance_tol_MW = 1e-2;
+cfg.solver.acceptance_tol_frac = 1e-5;
+cfg.solver.scale_site_constraints = true;
+cfg.solver.matrix_diagnostics = true;
+cfg.solver.matrix_tiny_coeff_tol = 1e-8;
+cfg.solver.matrix_warn_range = 1e10;
 cfg.solver.log_to_file = false;
 cfg.solver.log_dir = fullfile(cfg.output_root, 'gurobi_logs');
 

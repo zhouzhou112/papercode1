@@ -35,6 +35,12 @@ cost_scale = 1e6;
 hourly_band_delta_this_year = hourly_band_delta_for_year(year);
 hourly_band_delta_up_this_year = hourly_band_delta_side_for_year(year, "up");
 hourly_band_delta_low_this_year = hourly_band_delta_side_for_year(year, "low");
+site_bess_duration_h = double(get_project_bess_opt('duration_h', 2));
+site_bess_power_max_ratio = double(get_project_bess_opt('site_bess_power_max_ratio', 1.0));
+site_bess_energy_max_ratio = double(get_project_bess_opt('site_bess_energy_max_ratio', site_bess_duration_h * site_bess_power_max_ratio));
+site_bess_vom_USD_per_MWh = double(get_project_bess_opt('site_vom_USD_per_MWh', 0));
+site_flow_penalty_USD_per_MWh = double(get_project_bess_opt('flow_penalty', 0));
+allow_grid_output_above_wind_capacity = logical(get_project_bess_opt('allow_grid_output_above_wind_capacity', false));
 
 dispatch_tiebreak_enable = false;
 dispatch_tiebreak_cost_USD_per_MWh = 0;
@@ -69,6 +75,13 @@ end
 
 cursor = 0;
 idx.x = alloc(P.n);
+idx.pgrid = alloc(P.n*T);
+idx.site_ch = alloc(P.n*T);
+idx.site_dis = alloc(P.n*T);
+idx.site_soc = alloc(P.n*T);
+idx.site_curt = alloc(P.n*T);
+idx.site_bess_P = alloc(P.n);
+idx.site_bess_E = alloc(P.n);
 idx.pdel = alloc(T); idx.credit = alloc(T); idx.curt = alloc(T);
 idx.bch = alloc(T); idx.bdis = alloc(T); idx.bsoc = alloc(T); idx.bP = alloc(1); idx.bE = alloc(1);
 idx.vch = alloc(T); idx.vdis = alloc(T); idx.vsoc = alloc(T); idx.vP = alloc(1); idx.vE = alloc(1);
@@ -125,6 +138,10 @@ end
 
 f = zeros(nvar,1);
 f(idx.x) = P.annual_cost_USDyr;
+f(idx.site_bess_P) = cost.bess.power_annual_USD_per_MWyr;
+f(idx.site_bess_E) = cost.bess.energy_annual_USD_per_MWhyr;
+f(idx.site_ch) = f(idx.site_ch) + site_flow_penalty_USD_per_MWh;
+f(idx.site_dis) = f(idx.site_dis) + site_flow_penalty_USD_per_MWh + site_bess_vom_USD_per_MWh;
 f(idx.bP) = cost.bess.power_annual_USD_per_MWyr;
 f(idx.bE) = cost.bess.energy_annual_USD_per_MWhyr;
 f(idx.bdis) = cost.bess.VOM_USD_per_MWh;
@@ -180,7 +197,10 @@ logstage("objective");
 
 % Hourly electricity balance.
 Aeq = sparse(T,nvar);
-Aeq(:,idx.x) = -sparse(double(P.profile_MW));
+if P.n > 0
+    rows = repmat((1:T)', P.n, 1);
+    Aeq = Aeq + sparse(rows, idx.pgrid(:), -ones(P.n*T,1), T, nvar);
+end
 Aeq(:,idx.pdel)=speye(T); Aeq(:,idx.curt)=speye(T);
 Aeq(:,idx.bch)=speye(T); Aeq(:,idx.bdis)=-speye(T);
 Aeq(:,idx.vch)=speye(T); Aeq(:,idx.vdis)=-speye(T);
@@ -192,6 +212,16 @@ if cfg.p2h.enabled
 end
 beq = fixed_profile;
 logstage("balance");
+
+% Site-side wind, BESS, curtailment, and grid-injection definitions.
+if P.n > 0
+    [Asite,bsite] = site_energy_balance();
+    [Asoc,bsoc] = site_soc_balance();
+    [Adur,bdur] = site_duration_equalities();
+    Aeq = [Aeq; Asite; Asoc; Adur];
+    beq = [beq; bsite; bsoc; bdur];
+end
+logstage("site equalities");
 
 % Annual cyclic storage inventories.
 [Ab,bb] = block_soc(idx.bch,idx.bdis,idx.bsoc,cost.bess.eta_ch,cost.bess.eta_dis,cost.bess.closure_h);
@@ -296,6 +326,9 @@ if h2_available
 end
 if cfg.p2h.enabled
     simple_cap(idx.p2h,idx.p2hP,0);
+end
+if P.n > 0
+    site_bounds();
 end
 logstage("bounds");
 
@@ -424,10 +457,15 @@ elseif delivery_mode == "hourly_band"
     end
 end
 
-row=sparse(1,nvar); row(idx.curt)=1/annual_scale;
-row(idx.x)=(P.project_curt_MWh-cfg.delivery.max_curtailment_frac*P.raw_MWh)/annual_scale;
-if cfg.delivery.diagnostic_slack, row(idx.slack_curtail)=-1/annual_scale; end
-append(row,(cfg.delivery.max_curtailment_frac*state.fixed_raw_MWh-state.fixed_project_curt_MWh)/annual_scale);
+gamma_curt = cfg.delivery.max_curtailment_frac;
+curt_cols = [idx.curt(:); idx.site_curt(:); idx.x(:)];
+curt_vals = [ones(numel(idx.curt),1); ones(numel(idx.site_curt),1); -gamma_curt * P.raw_MWh(:)];
+if cfg.delivery.diagnostic_slack
+    curt_cols = [curt_cols; idx.slack_curtail];
+    curt_vals = [curt_vals; -1];
+end
+row = sparse(ones(numel(curt_cols),1), curt_cols, curt_vals/annual_scale, 1, nvar);
+append(row,(gamma_curt*state.fixed_raw_MWh-state.fixed_project_curt_MWh)/annual_scale);
 
 if cfg.p2h.enabled
     row=sparse(1,nvar); row(idx.p2h)=1/annual_scale;
@@ -451,16 +489,26 @@ end
 
 A = vertcat(A_blocks{:});
 b = vertcat(b_blocks{:});
+lp_size = struct('nvar',nvar, ...
+    'Aeq_rows',size(Aeq,1),'Aeq_cols',size(Aeq,2),'Aeq_nnz',nnz(Aeq), ...
+    'A_rows',size(A,1),'A_cols',size(A,2),'A_nnz',nnz(A));
+if cfg.run.verbose
+    fprintf('[LPSize] %s %d nvar=%d Aeq=%dx%d nnzAeq=%d A=%dx%d nnzA=%d\n', ...
+        char(prov_name), year, lp_size.nvar, lp_size.Aeq_rows, lp_size.Aeq_cols, lp_size.Aeq_nnz, ...
+        lp_size.A_rows, lp_size.A_cols, lp_size.A_nnz);
+end
 logstage("assembled");
 cfgsolve=cfg;
 if is_frontier
     cfgsolve.solver.method=2;
     cfgsolve.solver.crossover=1;
 end
+cfgsolve.solver.current_log_file = make_solver_log_file("stage1");
 [z,solver] = solve_lp(fsolve,A,b,Aeq,beq,lb,ub,cfgsolve);
 if is_frontier && isempty(z)
     cfgsolve.solver.method=1;
     cfgsolve.solver.crossover=0;
+    cfgsolve.solver.current_log_file = make_solver_log_file("frontier_fallback");
     [z,solver] = solve_lp(fsolve,A,b,Aeq,beq,lb,ub,cfgsolve);
 end
 stage1_z = z;
@@ -504,12 +552,190 @@ result = package_result(z,solver);
         A_blocks{end+1,1}=R;
         b_blocks{end+1,1}=rhs;
     end
+    function log_file = make_solver_log_file(stage)
+        log_file = "";
+        if ~isfield(cfg,'solver') || ~isfield(cfg.solver,'log_to_file') || ~cfg.solver.log_to_file
+            return
+        end
+        log_dir = fullfile(cfg.output_root, 'gurobi_logs');
+        if isfield(cfg.solver,'log_dir') && strlength(string(cfg.solver.log_dir)) > 0
+            log_dir = char(cfg.solver.log_dir);
+        end
+        if ~isfolder(log_dir)
+            mkdir(log_dir);
+        end
+        clean_mode = regexprep(char(mode), '[^\w\-]+', '_');
+        clean_stage = regexprep(char(stage), '[^\w\-]+', '_');
+        log_file = string(fullfile(log_dir, sprintf('gurobi_%s_%d_%s_%s.log', ...
+            char(prov_name), year, clean_mode, clean_stage)));
+    end
     function m = month_index()
         if isfield(I,'month_id')
             m = double(I.month_id(:));
         else
             m = month((datetime(2025,1,1,0,0,0) + hours(0:(T-1)))');
         end
+    end
+    function v = get_project_bess_opt(name, default)
+        v = default;
+        if isfield(cfg,'project_bess') && isfield(cfg.project_bess,name)
+            v = cfg.project_bess.(name);
+        end
+    end
+    function [R,rhs] = site_energy_balance()
+        nt = P.n*T;
+        rr = (1:nt)';
+        xcols = repelem(idx.x(:), T);
+        xcols = xcols(:);
+        raw = double(P.raw_profile_MW(:));
+        R = sparse([rr; rr; rr; rr; rr], ...
+            [idx.pgrid(:); idx.site_ch(:); idx.site_curt(:); idx.site_dis(:); xcols], ...
+            [ones(nt,1); ones(nt,1); ones(nt,1); -ones(nt,1); -raw], nt, nvar);
+        rhs = zeros(nt,1);
+    end
+    function [R,rhs] = site_soc_balance()
+        nt = P.n*T;
+        rr = (1:nt)';
+        soc = reshape(idx.site_soc, T, P.n);
+        closure_h = max(1, min(T, round(double(get_project_bess_opt('daily_closure_h', T)))));
+        prev = zeros(T,1);
+        for bs = 1:closure_h:T
+            be = min(T, bs+closure_h-1);
+            prev(bs) = be;
+            if be > bs
+                prev((bs+1):be) = (bs:(be-1))';
+            end
+        end
+        prev_soc = soc(prev,:);
+        R = sparse([rr; rr; rr; rr], ...
+            [idx.site_soc(:); prev_soc(:); idx.site_ch(:); idx.site_dis(:)], ...
+            [ones(nt,1); -ones(nt,1); -cost.bess.eta_ch*ones(nt,1); (1/cost.bess.eta_dis)*ones(nt,1)], nt, nvar);
+        rhs = zeros(nt,1);
+    end
+    function [R,rhs] = site_duration_equalities()
+        rr = (1:P.n)';
+        R = sparse([rr; rr], [idx.site_bess_E(:); idx.site_bess_P(:)], ...
+            [ones(P.n,1); -site_bess_duration_h*ones(P.n,1)], P.n, nvar);
+        rhs = zeros(P.n,1);
+    end
+    function site_bounds()
+        nt = P.n*T;
+        rr = (1:nt)';
+        capP_cols = repelem(idx.site_bess_P(:), T); capP_cols = capP_cols(:);
+        capE_cols = repelem(idx.site_bess_E(:), T); capE_cols = capE_cols(:);
+        xcols = repelem(idx.x(:), T); xcols = xcols(:);
+        cap_by_hour = repelem(P.cap_MW(:), T); cap_by_hour = cap_by_hour(:);
+        raw_by_hour = double(P.raw_profile_MW(:));
+
+        R = sparse([rr; rr], [idx.site_ch(:); capP_cols], [ones(nt,1); -ones(nt,1)], nt, nvar);
+        append(R, zeros(nt,1));
+        R = sparse([rr; rr], [idx.site_dis(:); capP_cols], [ones(nt,1); -ones(nt,1)], nt, nvar);
+        append(R, zeros(nt,1));
+        R = sparse([rr; rr], [idx.site_soc(:); capE_cols], [ones(nt,1); -ones(nt,1)], nt, nvar);
+        append(R, zeros(nt,1));
+
+        % Preserve the original project LP curtailment bound after scaling by x.
+        R = sparse([rr; rr], [idx.site_curt(:); xcols], [ones(nt,1); -raw_by_hour], nt, nvar);
+        append(R, zeros(nt,1));
+
+        rrn = (1:P.n)';
+        R = sparse([rrn; rrn], [idx.site_bess_P(:); idx.x(:)], ...
+            [ones(P.n,1); -site_bess_power_max_ratio*P.cap_MW(:)], P.n, nvar);
+        append(R, zeros(P.n,1));
+        R = sparse([rrn; rrn], [idx.site_bess_E(:); idx.x(:)], ...
+            [ones(P.n,1); -site_bess_energy_max_ratio*P.cap_MW(:)], P.n, nvar);
+        append(R, zeros(P.n,1));
+
+        if logical(get_project_bess_opt('enforce_max_cycles_per_day', false))
+            [Rcyc,bcyc] = site_cycle_bounds();
+            append(Rcyc, bcyc);
+        end
+
+        pg = reshape(idx.pgrid, T, P.n);
+        if T > 1
+            nr = (T-1)*P.n;
+            rrr = (1:nr)';
+            pg_now = pg(2:end,:);
+            pg_prev = pg(1:end-1,:);
+            ramp_x = repelem(P.ramp_limit_pu_per_h(:).*P.cap_MW(:), T-1); ramp_x = ramp_x(:);
+            ramp_xcols = repelem(idx.x(:), T-1); ramp_xcols = ramp_xcols(:);
+            R = sparse([rrr; rrr; rrr], [pg_now(:); pg_prev(:); ramp_xcols], ...
+                [ones(nr,1); -ones(nr,1); -ramp_x], nr, nvar);
+            append(R, zeros(nr,1));
+            R = sparse([rrr; rrr; rrr], [pg_prev(:); pg_now(:); ramp_xcols], ...
+                [ones(nr,1); -ones(nr,1); -ramp_x], nr, nvar);
+            append(R, zeros(nr,1));
+        end
+
+        cols = [idx.pgrid(:); xcols];
+        vals = [ones(nt,1); -cap_by_hour];
+        rows = [rr; rr];
+        if allow_grid_output_above_wind_capacity
+            cols = [cols; capP_cols];
+            vals = [vals; -ones(nt,1)];
+            rows = [rows; rr];
+        end
+        R = sparse(rows, cols, vals, nt, nvar);
+        append(R, zeros(nt,1));
+    end
+    function [R,rhs] = site_cycle_bounds()
+        closure_h = max(1, min(T, round(double(get_project_bess_opt('daily_closure_h', 24)))));
+        max_cycles = double(get_project_bess_opt('max_cycles_per_day', inf));
+        if ~isfinite(max_cycles)
+            R = sparse(0,nvar);
+            rhs = zeros(0,1);
+            return
+        end
+        nblock = ceil(T/closure_h);
+        nr = P.n*nblock;
+        rows = zeros(2*P.n*T + nr,1);
+        cols = zeros(2*P.n*T + nr,1);
+        vals = zeros(2*P.n*T + nr,1);
+        pos = 0;
+        for jj = 1:P.n
+            for bb = 1:nblock
+                row_id = (jj-1)*nblock + bb;
+                t1 = (bb-1)*closure_h + 1;
+                t2 = min(T, bb*closure_h);
+                h = t1:t2;
+                nh = numel(h);
+                ch_cols = idx.site_ch((jj-1)*T + h);
+                dis_cols = idx.site_dis((jj-1)*T + h);
+                rows(pos+(1:nh)) = row_id;
+                cols(pos+(1:nh)) = ch_cols(:);
+                vals(pos+(1:nh)) = 0.5;
+                pos = pos + nh;
+                rows(pos+(1:nh)) = row_id;
+                cols(pos+(1:nh)) = dis_cols(:);
+                vals(pos+(1:nh)) = 0.5;
+                pos = pos + nh;
+                rows(pos+1) = row_id;
+                cols(pos+1) = idx.site_bess_E(jj);
+                vals(pos+1) = -max_cycles;
+                pos = pos + 1;
+            end
+        end
+        rows = rows(1:pos);
+        cols = cols(1:pos);
+        vals = vals(1:pos);
+        R = sparse(rows, cols, vals, nr, nvar);
+        rhs = zeros(nr,1);
+    end
+    function prev_soc = site_soc_prev_matrix(soc)
+        if isempty(soc)
+            prev_soc = soc;
+            return
+        end
+        closure_h = max(1, min(T, round(double(get_project_bess_opt('daily_closure_h', T)))));
+        prev = zeros(T,1);
+        for bs = 1:closure_h:T
+            be = min(T, bs+closure_h-1);
+            prev(bs) = be;
+            if be > bs
+                prev((bs+1):be) = (bs:(be-1))';
+            end
+        end
+        prev_soc = soc(prev,:);
     end
     function [z2,sol2] = solve_smooth_stage(z1, cstar)
         z2 = [];
@@ -584,6 +810,7 @@ result = package_result(z,solver);
         cfg2 = cfgsolve;
         cfg2.solver.method = 2;
         cfg2.solver.crossover = 0;
+        cfg2.solver.current_log_file = make_solver_log_file("smooth_second_stage");
         [z2,sol2] = solve_lp(f2,A2,b2,Aeq2,beq2,lb2,ub2,cfg2);
         sol2.stage = "smooth_second_stage";
     end
@@ -610,6 +837,12 @@ result = package_result(z,solver);
     end
     function out=package_result(zv,sol)
         out=struct(); out.solver=sol; out.mode=mode; out.province=string(prov_name); out.year=year;
+        out.lp_size = lp_size;
+        out.solver_status = string(sol.status);
+        out.solver_runtime_s = NaN;
+        out.solver_params_used = struct();
+        if isfield(sol,'runtime_s'), out.solver_runtime_s = sol.runtime_s; end
+        if isfield(sol,'params'), out.solver_params_used = sol.params; end
         if isempty(zv), out.feasible=false; return; end
         out.feasible=true; out.x=zv(idx.x); out.packages=P; out.h2_available=h2_available;
         out.delivery_mode=delivery_mode;
@@ -637,6 +870,35 @@ result = package_result(z,solver);
         end
         if is_frontier, out.Econtract_MWh=zv(idx.contract); else, out.Econtract_MWh=fixed_target; end
         out.Pshape_MW=out.Econtract_MWh * shape_unit;
+        pgrid_mat = reshape(zv(idx.pgrid), T, P.n);
+        site_ch_mat = reshape(zv(idx.site_ch), T, P.n);
+        site_dis_mat = reshape(zv(idx.site_dis), T, P.n);
+        site_soc_mat = reshape(zv(idx.site_soc), T, P.n);
+        site_curt_mat = reshape(zv(idx.site_curt), T, P.n);
+        out.pgrid_MW = pgrid_mat;
+        out.site_ch_MW = site_ch_mat;
+        out.site_dis_MW = site_dis_mat;
+        out.site_soc_MWh = site_soc_mat;
+        out.site_curt_MW = site_curt_mat;
+        out.site_bess_P_add_MW = zv(idx.site_bess_P);
+        out.site_bess_E_add_MWh = zv(idx.site_bess_E);
+        out.grid_dispatch_profile_MW = sum(pgrid_mat, 2);
+        out.grid_dispatch_MWh = sum(out.grid_dispatch_profile_MW);
+        out.site_curt_MWh_by_pkg = sum(site_curt_mat, 1)';
+        out.site_curt_MWh = sum(out.site_curt_MWh_by_pkg);
+        out.site_bess_capacity_annual_cost_USDyr_by_pkg = ...
+            out.site_bess_P_add_MW * cost.bess.power_annual_USD_per_MWyr + ...
+            out.site_bess_E_add_MWh * cost.bess.energy_annual_USD_per_MWhyr;
+        out.site_bess_vom_USDyr_by_pkg = sum(site_dis_mat, 1)' * site_bess_vom_USD_per_MWh;
+        out.site_bess_flow_penalty_USDyr_by_pkg = ...
+            sum(site_ch_mat + site_dis_mat, 1)' * site_flow_penalty_USD_per_MWh;
+        out.site_bess_annual_cost_USDyr_by_pkg = ...
+            out.site_bess_capacity_annual_cost_USDyr_by_pkg + out.site_bess_vom_USDyr_by_pkg + ...
+            out.site_bess_flow_penalty_USDyr_by_pkg;
+        out.site_bess_capacity_annual_cost_USDyr = sum(out.site_bess_capacity_annual_cost_USDyr_by_pkg);
+        out.site_bess_vom_USDyr = sum(out.site_bess_vom_USDyr_by_pkg);
+        out.site_bess_flow_penalty_USDyr = sum(out.site_bess_flow_penalty_USDyr_by_pkg);
+        out.site_bess_annual_cost_USDyr = sum(out.site_bess_annual_cost_USDyr_by_pkg);
         out.stage1=struct('Pdel_MW',zeros(T,1),'SystemCurtailment_MW',zeros(T,1), ...
             'Cost_USD',stage1_cost_USD,'SolverStatus',"not_run");
         if ~isempty(stage1_z)
@@ -647,11 +909,11 @@ result = package_result(z,solver);
         out.wind_cap_add_MW=P.cap_MW'*out.x;
         out.wind_cap_total_MW=state.fixed_wind_cap_MW+out.wind_cap_add_MW;
         out.raw_wind_profile_MW=state.fixed_raw_profile_MW+double(P.raw_profile_MW)*out.x;
-        out.project_output_profile_MW=fixed_profile+double(P.profile_MW)*out.x;
-        out.project_bess_P_add_MW=P.project_bess_P_MW'*out.x;
-        out.project_bess_E_add_MWh=P.project_bess_E_MWh'*out.x;
+        out.project_output_profile_MW=fixed_profile+out.grid_dispatch_profile_MW;
+        out.project_bess_P_add_MW=sum(out.site_bess_P_add_MW);
+        out.project_bess_E_add_MWh=sum(out.site_bess_E_add_MWh);
         out.raw_wind_MWh=state.fixed_raw_MWh+P.raw_MWh'*out.x;
-        out.project_curt_MWh=state.fixed_project_curt_MWh+P.project_curt_MWh'*out.x;
+        out.project_curt_MWh=state.fixed_project_curt_MWh+out.site_curt_MWh;
         out.system_curt_MWh=sum(out.system_curt_MW);
         out.total_curt_MWh=out.project_curt_MWh+out.system_curt_MWh;
         out.delivery_MWh=sum(out.Pdel_MW); out.credit_MWh=sum(out.Pcredit_MW);
@@ -659,7 +921,7 @@ result = package_result(z,solver);
         out.curtailment_rate=out.total_curt_MWh/max(out.raw_wind_MWh,eps);
         C=struct();
         C.wind=state.fixed_wind_annual_cost_USDyr+P.wind_annual_cost_USDyr'*out.x;
-        C.project_bess=state.fixed_project_bess_annual_cost_USDyr+P.project_bess_annual_cost_USDyr'*out.x;
+        C.project_bess=state.fixed_project_bess_annual_cost_USDyr+out.site_bess_capacity_annual_cost_USDyr;
         C.system_bess=state.bess.annual_cost_USDyr+zv(idx.bP)*cost.bess.power_annual_USD_per_MWyr+zv(idx.bE)*cost.bess.energy_annual_USD_per_MWhyr;
         C.vrb=state.vrb.annual_cost_USDyr+zv(idx.vP)*cost.vrb.power_annual_USD_per_MWyr+zv(idx.vE)*cost.vrb.energy_annual_USD_per_MWhyr;
         C.h2=state.h2.annual_cost_USDyr;
@@ -667,7 +929,9 @@ result = package_result(z,solver);
             C.h2=C.h2+zv(idx.helP)*cost.h2.electrolyzer_annual_USD_per_MWyr+zv(idx.hgenP)*cost.h2.generator_annual_USD_per_MWyr+zv(idx.hE)*cost.h2.storage_annual_USD_per_MWhyr;
         end
         if cfg.p2h.enabled, C.h2=C.h2+zv(idx.p2hP)*cost.h2.electrolyzer_annual_USD_per_MWyr; end
-        C.operation=sum(zv(idx.bdis))*cost.bess.VOM_USD_per_MWh+sum(zv(idx.vdis))*cost.vrb.VOM_USD_per_MWh;
+        C.operation=sum(zv(idx.site_ch)+zv(idx.site_dis))*site_flow_penalty_USD_per_MWh + ...
+            sum(zv(idx.site_dis))*site_bess_vom_USD_per_MWh+ ...
+            sum(zv(idx.bdis))*cost.bess.VOM_USD_per_MWh+sum(zv(idx.vdis))*cost.vrb.VOM_USD_per_MWh;
         if h2_available, C.operation=C.operation+sum(zv(idx.hgen))*cost.h2.VOM_USD_per_MWh_gen; end
         C.gross_total=C.wind+C.project_bess+C.system_bess+C.vrb+C.h2+C.operation;
         C.p2h_revenue=out.p2h.revenue_USDyr; C.net_total=C.gross_total-C.p2h_revenue;
@@ -720,6 +984,10 @@ result = package_result(z,solver);
             'ProjectRampMode',string(cfg.project_bess.ramp_mode), ...
             'ProjectRampQuantile',cfg.project_bess.ramp_quantile, ...
             'ProjectBESSDuration_h',cfg.project_bess.duration_h, ...
+            'ProjectBESSSiteVOM_USD_per_MWh',site_bess_vom_USD_per_MWh, ...
+            'ProjectBESSSiteFlowPenalty_USD_per_MWh',site_flow_penalty_USD_per_MWh, ...
+            'ProjectBESSSitePowerMaxRatio',site_bess_power_max_ratio, ...
+            'ProjectBESSSiteEnergyMaxRatio',site_bess_energy_max_ratio, ...
             'HourlyBandDelta',hourly_band_delta_this_year, ...
             'HourlyBandDeltaUp',hourly_band_delta_up_this_year, ...
             'HourlyBandDeltaLow',hourly_band_delta_low_this_year, ...
@@ -754,6 +1022,38 @@ result = package_result(z,solver);
         sm.stage2_status=stage2_status;
         sm.stage2_used=stage2_used;
         out.smooth=sm;
+        out.site_energy_balance_max_abs = 0;
+        out.site_soc_residual_max_abs = 0;
+        out.grid_ramp_max_MW_per_h = 0;
+        out.grid_ramp_allowed_MW_per_h = zeros(0,1);
+        out.grid_ramp_violation_max_MW = 0;
+        out.site_grid_capacity_violation_max_MW = 0;
+        out.site_curtailment_bound_violation_max_MW = 0;
+        if P.n > 0
+            raw_mat = double(P.raw_profile_MW);
+            out.site_energy_balance_max_abs = max(abs(out.pgrid_MW + out.site_ch_MW + ...
+                out.site_curt_MW - out.site_dis_MW - raw_mat .* out.x(:)'), [], 'all');
+            soc_prev = site_soc_prev_matrix(out.site_soc_MWh);
+            out.site_soc_residual_max_abs = max(abs(out.site_soc_MWh - soc_prev - ...
+                cost.bess.eta_ch*out.site_ch_MW + out.site_dis_MW/cost.bess.eta_dis), [], 'all');
+            ramp_abs = abs(diff(out.pgrid_MW,1,1));
+            allowed = (P.ramp_limit_pu_per_h(:) .* P.cap_MW(:) .* out.x(:))';
+            out.grid_ramp_allowed_MW_per_h = allowed(:);
+            if ~isempty(ramp_abs)
+                out.grid_ramp_max_MW_per_h = max(ramp_abs, [], 'all');
+                allowed_mat = repmat(allowed, T-1, 1);
+                out.grid_ramp_violation_max_MW = max([0; ramp_abs(:) - allowed_mat(:)]);
+            end
+            cap_allowed = (P.cap_MW(:) .* out.x(:))';
+            if allow_grid_output_above_wind_capacity
+                cap_allowed = cap_allowed + out.site_bess_P_add_MW(:)';
+            end
+            cap_allowed_mat = repmat(cap_allowed, T, 1);
+            out.site_grid_capacity_violation_max_MW = max([0; out.pgrid_MW(:) - cap_allowed_mat(:)]);
+            x_by_hour = repelem(out.x(:), T);
+            x_by_hour = x_by_hour(:);
+            out.site_curtailment_bound_violation_max_MW = max([0; out.site_curt_MW(:) - raw_mat(:) .* x_by_hour]);
+        end
         out.max_eq_residual=max(abs(Aeq*zv-beq));
         out.max_ineq_residual=max([0;A*zv-b]);
     end
@@ -890,13 +1190,24 @@ if strcmpi(cfg.solver.name,'gurobi') && exist('gurobi','file')>0
     info=struct('name',"gurobi",'status',"not_run");
     for mi=1:numel(methods)
         for ci=1:numel(crossovers)
-            params.OutputFlag=cfg.solver.output_flag; params.Threads=cfg.solver.threads;
-            params.FeasibilityTol=cfg.solver.feasibility_tol; params.OptimalityTol=cfg.solver.optimality_tol;
-            params.Method=methods(mi); params.Crossover=crossovers(ci); params.NumericFocus=1;
-            if isfinite(cfg.solver.time_limit_s), params.TimeLimit=cfg.solver.time_limit_s; end
-            r=gurobi(model,params);
-            info=struct('name',"gurobi",'status',string(r.status),'method',methods(mi),'crossover',crossovers(ci));
+            params=build_gurobi_params(cfg,methods(mi),crossovers(ci));
+            tsolve = tic;
+            try
+                r=gurobi(model,params);
+                runtime_s = toc(tsolve);
+            catch ME
+                runtime_s = toc(tsolve);
+                info=struct('name',"gurobi",'status',"ERROR",'method',methods(mi), ...
+                    'crossover',crossovers(ci),'runtime_s',runtime_s,'params',params, ...
+                    'error_message',string(ME.message));
+                if isfield(params,'LogFile'), info.log_file = string(params.LogFile); end
+                continue
+            end
+            info=struct('name',"gurobi",'status',string(r.status),'method',methods(mi), ...
+                'crossover',crossovers(ci),'runtime_s',runtime_s,'params',params);
             if isfield(r,'objval'), info.objective=r.objval; end
+            if isfield(r,'runtime'), info.gurobi_runtime_s=r.runtime; end
+            if isfield(params,'LogFile'), info.log_file = string(params.LogFile); end
             if isfield(r,'x') && string(r.status)=="OPTIMAL"
                 z=r.x;
                 return
@@ -913,7 +1224,72 @@ if strcmpi(cfg.solver.name,'gurobi') && exist('gurobi','file')>0
 else
     opts=optimoptions('linprog','Display','none','ConstraintTolerance',cfg.solver.feasibility_tol, ...
         'OptimalityTolerance',cfg.solver.optimality_tol);
+    tsolve = tic;
     [z,obj,exitflag,output]=linprog(f,A,b,Aeq,beq,lb,ub,opts);
-    info=struct('name',"linprog",'status',string(output.message),'exitflag',exitflag,'objective',obj);
+    info=struct('name',"linprog",'status',string(output.message),'exitflag',exitflag, ...
+        'objective',obj,'runtime_s',toc(tsolve));
+end
+end
+
+function params = build_gurobi_params(cfg, method, crossover)
+params.OutputFlag = solver_field(cfg,'output_flag',0);
+params.Threads = solver_field(cfg,'threads',0);
+params.FeasibilityTol = solver_field(cfg,'feasibility_tol',1e-7);
+params.OptimalityTol = solver_field(cfg,'optimality_tol',1e-7);
+params.Method = method;
+params.Crossover = crossover;
+params.NumericFocus = solver_field(cfg,'numeric_focus',1);
+if isfinite(solver_field(cfg,'time_limit_s',inf))
+    params.TimeLimit = solver_field(cfg,'time_limit_s',inf);
+end
+params = set_nonnegative_param(params,cfg,'presolve','Presolve');
+params = set_nonnegative_param(params,cfg,'predual','PreDual');
+params = set_nonnegative_param(params,cfg,'presparsify','PreSparsify');
+params = set_nonnegative_param(params,cfg,'aggregate','Aggregate');
+params = set_nonnegative_param(params,cfg,'scaleflag','ScaleFlag');
+params = set_positive_param(params,cfg,'barconvtol','BarConvTol');
+params = set_nonnegative_param(params,cfg,'barhomogeneous','BarHomogeneous');
+if method == 6
+    params = set_positive_param(params,cfg,'pdhg_convtol','PDHGConvTol');
+    params = set_positive_param(params,cfg,'pdhg_abstol','PDHGAbsTol');
+    params = set_positive_param(params,cfg,'pdhg_reltol','PDHGRelTol');
+    pdhg_iterlimit = solver_field(cfg,'pdhg_iterlimit',inf);
+    if isfinite(pdhg_iterlimit)
+        params.PDHGIterLimit = pdhg_iterlimit;
+    end
+    pdhg_gpu = solver_field(cfg,'pdhg_gpu',0);
+    if ispc && pdhg_gpu ~= 0
+        warning('Rev04:GurobiPDHGGPUWindows', ...
+            'PDHGGPU was requested on Windows; local win64 Gurobi cannot use GPU PDHG, so PDHGGPU is set to 0.');
+        pdhg_gpu = 0;
+    end
+    params.PDHGGPU = pdhg_gpu;
+end
+if isfield(cfg.solver,'current_log_file') && strlength(string(cfg.solver.current_log_file)) > 0
+    params.LogFile = char(cfg.solver.current_log_file);
+    if params.OutputFlag ~= 0
+        params.LogToConsole = 0;
+    end
+end
+end
+
+function params = set_nonnegative_param(params,cfg,field_name,param_name)
+v = solver_field(cfg,field_name,-1);
+if isfinite(v) && v >= 0
+    params.(param_name) = v;
+end
+end
+
+function params = set_positive_param(params,cfg,field_name,param_name)
+v = solver_field(cfg,field_name,NaN);
+if isfinite(v) && v > 0
+    params.(param_name) = v;
+end
+end
+
+function v = solver_field(cfg,field_name,default_val)
+v = default_val;
+if isfield(cfg,'solver') && isfield(cfg.solver,field_name) && ~isempty(cfg.solver.(field_name))
+    v = cfg.solver.(field_name);
 end
 end

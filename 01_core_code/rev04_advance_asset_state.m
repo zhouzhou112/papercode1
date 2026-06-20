@@ -2,28 +2,59 @@ function [state, add] = rev04_advance_asset_state(state, result, cost, year)
 % Add x_new(u,tau,b,y) as physical area-development-share vintage cohorts.
 
 assert(result.feasible,'Cannot advance an infeasible result.');
-x=result.x; P=result.packages; take=find(x>1e-7);
+x_solved=result.x; x=x_solved; P=result.packages; take=find(x>1e-7);
 x=cap_new_share_to_remaining_area(x,P,state,take);
+pP = 0;
+pE = 0;
 for jj=reshape(take,1,[])
     share=x(jj);
+    profile_MW = share*double(P.profile_MW(:,jj));
+    project_curt_MWh = share*P.project_curt_MWh(jj);
+    project_bess_P_MW = share*P.project_bess_P_MW(jj);
+    project_bess_E_MWh = share*P.project_bess_E_MWh(jj);
+    project_bess_annual_cost_USDyr = share*P.project_bess_annual_cost_USDyr(jj);
+    if isfield(result,'pgrid_MW') && size(result.pgrid_MW,2) >= jj
+        if x_solved(jj) > 1e-7
+            flow_scale = share / x_solved(jj);
+        else
+            flow_scale = 0;
+        end
+        profile_MW = flow_scale * result.pgrid_MW(:,jj);
+        if isfield(result,'site_curt_MWh_by_pkg')
+            project_curt_MWh = flow_scale * result.site_curt_MWh_by_pkg(jj);
+        end
+        if isfield(result,'site_bess_P_add_MW')
+            project_bess_P_MW = flow_scale * result.site_bess_P_add_MW(jj);
+        end
+        if isfield(result,'site_bess_E_add_MWh')
+            project_bess_E_MWh = flow_scale * result.site_bess_E_add_MWh(jj);
+        end
+        if isfield(result,'site_bess_annual_cost_USDyr_by_pkg')
+            project_bess_annual_cost_USDyr = flow_scale * result.site_bess_annual_cost_USDyr_by_pkg(jj);
+        else
+            project_bess_annual_cost_USDyr = project_bess_P_MW*cost.bess.power_annual_USD_per_MWyr + ...
+                project_bess_E_MWh*cost.bess.energy_annual_USD_per_MWhyr;
+        end
+    end
+    pP = pP + project_bess_P_MW;
+    pE = pE + project_bess_E_MWh;
     state.wind_cohorts(end+1)=struct( ...
         'build_year',year,'project_bess_replace_year',year, ...
         'site_idx',P.site_idx(jj),'rdu_id',P.rdu_id(jj), ...
         'turbine_idx',P.turbine_idx(jj),'package_idx',P.package_idx(jj),'share',share, ...
         'area_dev_km2',share*P.area_dev_km2(jj), ...
         'density_MW_per_km2',P.density_MW_per_km2(jj), ...
-        'cap_MW',share*P.cap_MW(jj),'profile_MW',share*double(P.profile_MW(:,jj)), ...
+        'cap_MW',share*P.cap_MW(jj),'profile_MW',profile_MW, ...
         'raw_profile_MW',share*double(P.raw_profile_MW(:,jj)), ...
-        'raw_MWh',share*P.raw_MWh(jj),'project_curt_MWh',share*P.project_curt_MWh(jj), ...
+        'raw_MWh',share*P.raw_MWh(jj),'project_curt_MWh',project_curt_MWh, ...
         'wind_annual_cost_USDyr',share*P.wind_annual_cost_USDyr(jj), ...
-        'project_bess_P_MW',share*P.project_bess_P_MW(jj), ...
-        'project_bess_E_MWh',share*P.project_bess_E_MWh(jj), ...
-        'project_bess_annual_cost_USDyr',share*P.project_bess_annual_cost_USDyr(jj));
+        'project_bess_P_MW',project_bess_P_MW, ...
+        'project_bess_E_MWh',project_bess_E_MWh, ...
+        'project_bess_annual_cost_USDyr',project_bess_annual_cost_USDyr);
 end
 
 state=rev04_refresh_rdu_state(state);
 
-pP=P.project_bess_P_MW'*x; pE=P.project_bess_E_MWh'*x;
 state.bess.P_MW=state.bess.P_MW+result.bess.P_add_MW;
 state.bess.E_MWh=state.bess.E_MWh+result.bess.E_add_MWh;
 state.bess.annual_cost_USDyr=state.bess.annual_cost_USDyr+ ...

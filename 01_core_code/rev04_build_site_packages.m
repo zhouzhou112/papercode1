@@ -1,10 +1,5 @@
-function P = rev04_build_site_packages(I, cfg, prov_idx, year, cost, used_frac)
+function P = rev04_build_site_packages(I, cfg, prov_idx, year, ~, used_frac)
 % Build mutually exclusive turbine/package candidates for one province-year.
-
-persistent ramp_smooth_cache
-if isempty(ramp_smooth_cache)
-    ramp_smooth_cache = containers.Map('KeyType','char','ValueType','any');
-end
 
 site_idx = find(strcmp(string(I.sites.prov_name), string(I.province_names(prov_idx))));
 if isempty(site_idx)
@@ -27,16 +22,6 @@ assert(~isempty(iy),'Year %d is not configured.',year);
 available_turbines = find(cfg.turbine_first_year <= year);
 raw_profiles = I.g_pu;
 T = I.T;
-disk_cache_enable = isfield(cfg.project_bess,'ramp_cache_enable') && logical(cfg.project_bess.ramp_cache_enable);
-disk_cache_dir = "";
-if disk_cache_enable
-    disk_cache_dir = string(cfg.project_bess.ramp_cache_dir);
-    if strlength(disk_cache_dir) == 0
-        disk_cache_enable = false;
-    elseif ~isfolder(disk_cache_dir)
-        mkdir(disk_cache_dir);
-    end
-end
 
 candidate_site = zeros(0,1);
 candidate_turb = zeros(0,1);
@@ -76,52 +61,31 @@ for si = reshape(site_idx,1,[])
         end
         raw_pu = squeeze(raw_profiles(si,ti,:));
         wind_cost = I.wind.C_wind_annual_year_USDyr(si,ti,iy);
-        cache_key = sprintf('%s_site%d_turb%d_ramp%.10g_dur%.4g', ...
-            char(cfg.revision), si, ti, ramp_limit, cfg.project_bess.duration_h);
-        if isKey(ramp_smooth_cache, cache_key)
-            sm = ramp_smooth_cache(cache_key);
-        else
-            cache_file = "";
-            if disk_cache_enable
-                cache_file = fullfile(disk_cache_dir, cache_filename(cache_key));
-            end
-            if disk_cache_enable && isfile(cache_file)
-                S = load(cache_file, 'sm');
-                sm = S.sm;
-            else
-                sm = rev04_smooth_project_profile_ramp_lp(raw_pu, ramp_limit, ...
-                    cfg.project_bess.duration_h, cfg.storage.bess.eta_ch, cfg.storage.bess.eta_dis, cfg);
-                if disk_cache_enable
-                    save(cache_file, 'sm', '-v7');
-                end
-            end
-            ramp_smooth_cache(cache_key) = sm;
-        end
-        bessP = sm.P_bess_pu * cap;
-        bessE = sm.E_bess_puh * cap;
-        project_bess_cost = bessP*cost.bess.power_annual_USD_per_MWyr + ...
-            bessE*cost.bess.energy_annual_USD_per_MWhyr;
+        raw_ramp = abs(diff(double(raw_pu(:))));
+        raw_q = local_percentiles(raw_ramp, [50 85 90 95]);
         candidate_site(end+1,1) = si; %#ok<AGROW>
         candidate_turb(end+1,1) = ti; %#ok<AGROW>
         candidate_pkg(end+1,1) = 1; %#ok<AGROW>
         cap_MW(end+1,1) = cap; %#ok<AGROW>
         raw_MWh(end+1,1) = cap * sum(raw_pu); %#ok<AGROW>
-        project_curt_MWh(end+1,1) = cap * sum(sm.curt_pu); %#ok<AGROW>
+        project_curt_MWh(end+1,1) = 0; %#ok<AGROW>
         wind_annual_cost_USDyr(end+1,1) = wind_cost; %#ok<AGROW>
-        project_bess_annual_cost_USDyr(end+1,1) = project_bess_cost; %#ok<AGROW>
-        annual_cost_USDyr(end+1,1) = wind_cost + project_bess_cost; %#ok<AGROW>
-        profile_cells{end+1,1} = single(cap * sm.output_pu); %#ok<AGROW>
+        project_bess_annual_cost_USDyr(end+1,1) = 0; %#ok<AGROW>
+        % Site-BESS capacity is endogenous in the unified LP, so the default
+        % screening cost remains raw wind cost and does not pre-price BESS.
+        annual_cost_USDyr(end+1,1) = wind_cost; %#ok<AGROW>
+        profile_cells{end+1,1} = single(cap * raw_pu); %#ok<AGROW>
         raw_profile_cells{end+1,1} = single(cap * raw_pu); %#ok<AGROW>
-        package_P_MW(end+1,1) = bessP; %#ok<AGROW>
-        package_E_MWh(end+1,1) = bessE; %#ok<AGROW>
-        ramp_limit_pu_per_h(end+1,1) = sm.ramp_limit_pu_per_h; %#ok<AGROW>
-        raw_ramp_p50(end+1,1) = sm.raw_ramp_p50; %#ok<AGROW>
-        raw_ramp_p85(end+1,1) = sm.raw_ramp_p85; %#ok<AGROW>
-        raw_ramp_p90(end+1,1) = sm.raw_ramp_p90; %#ok<AGROW>
-        raw_ramp_p95(end+1,1) = sm.raw_ramp_p95; %#ok<AGROW>
-        post_ramp_max(end+1,1) = sm.post_ramp_max; %#ok<AGROW>
-        post_ramp_p95(end+1,1) = sm.post_ramp_p95; %#ok<AGROW>
-        smooth_status(end+1,1) = sm.status; %#ok<AGROW>
+        package_P_MW(end+1,1) = 0; %#ok<AGROW>
+        package_E_MWh(end+1,1) = 0; %#ok<AGROW>
+        ramp_limit_pu_per_h(end+1,1) = ramp_limit; %#ok<AGROW>
+        raw_ramp_p50(end+1,1) = raw_q(1); %#ok<AGROW>
+        raw_ramp_p85(end+1,1) = raw_q(2); %#ok<AGROW>
+        raw_ramp_p90(end+1,1) = raw_q(3); %#ok<AGROW>
+        raw_ramp_p95(end+1,1) = raw_q(4); %#ok<AGROW>
+        post_ramp_max(end+1,1) = NaN; %#ok<AGROW>
+        post_ramp_p95(end+1,1) = NaN; %#ok<AGROW>
+        smooth_status(end+1,1) = "unified_lp"; %#ok<AGROW>
         rdu_id(end+1,1) = string(I.sites.grid_id(si)); %#ok<AGROW>
         area_dev_km2(end+1,1) = I.sites.A_km2(si); %#ok<AGROW>
         density_MW_per_km2(end+1,1) = cap / max(I.sites.A_km2(si),eps); %#ok<AGROW>
@@ -204,7 +168,26 @@ switch metric
     case "capacity"
         score = -cap_MW;
     otherwise
-        score = annual_cost_USDyr ./ max(raw_MWh, eps);
+        if metric == "raw_lcoe_plus_ramp_penalty"
+            raw_ramp_p90 = varargin{17};
+            raw_ramp_p95 = varargin{18};
+            q = "p90";
+            if isfield(cfg.screen,'raw_lcoe_ramp_penalty_quantile')
+                q = string(cfg.screen.raw_lcoe_ramp_penalty_quantile);
+            end
+            if q == "p95"
+                ramp_metric = raw_ramp_p95;
+            else
+                ramp_metric = raw_ramp_p90;
+            end
+            weight = 0;
+            if isfield(cfg.screen,'raw_lcoe_ramp_penalty_weight')
+                weight = double(cfg.screen.raw_lcoe_ramp_penalty_weight);
+            end
+            score = annual_cost_USDyr ./ max(raw_MWh, eps) + weight .* ramp_metric;
+        else
+            score = annual_cost_USDyr ./ max(raw_MWh, eps);
+        end
 end
 [~,ord] = sort(score,'ascend');
 keep = sort(ord(1:maxN));
@@ -218,7 +201,18 @@ for k = 1:numel(varargin)
 end
 end
 
-function name = cache_filename(key)
-name = regexprep(char(key), '[^A-Za-z0-9_.-]', '_');
-name = [name '.mat'];
+function qv = local_percentiles(x, p)
+x = sort(x(isfinite(x)));
+if isempty(x)
+    qv = NaN(size(p));
+    return
+end
+p = double(p(:));
+n = numel(x);
+pos = 1 + (n-1) .* p ./ 100;
+lo = floor(pos);
+hi = ceil(pos);
+w = pos - lo;
+qv = x(lo) .* (1-w) + x(hi) .* w;
+qv = reshape(qv, size(p));
 end

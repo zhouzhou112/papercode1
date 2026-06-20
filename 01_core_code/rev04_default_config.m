@@ -3,7 +3,7 @@ function cfg = rev04_default_config()
 
 root = fileparts(mfilename('fullpath'));
 cfg = struct();
-cfg.revision = "rev04_priority_core_20260617_monthlyband_01";
+cfg.revision = "rev04_unified_lp_site_bess_gurobi13";
 cfg.root = root;
 cfg.input_mat = fullfile(root, 'inner_inputs_2016_v3.mat');
 cfg.load_xlsx = fullfile(fileparts(root), 'Data output.xlsx');
@@ -81,7 +81,7 @@ cfg.dispatch_tiebreak.engineering_lcoe_delta_warning_frac = 0.01;
 cfg.dispatch_tiebreak.compare_no_tiebreak = false;
 
 cfg.project_bess = struct();
-cfg.project_bess.mode = "ramp_lp";
+cfg.project_bess.mode = "unified_lp";
 cfg.project_bess.duration_h = 2;
 cfg.project_bess.package_names = "Ramp2h";
 cfg.project_bess.ramp_mode = "quantile";
@@ -90,9 +90,14 @@ cfg.project_bess.ramp_scope = "province";
 cfg.project_bess.ramp_rate_per_hour = 0.02;
 cfg.project_bess.daily_closure_h = 24;
 cfg.project_bess.max_cycles_per_day = 1.0;
+cfg.project_bess.enforce_max_cycles_per_day = false;
 cfg.project_bess.ramp_slack_penalty = 1e7;
 cfg.project_bess.flow_penalty = 1e-3;
-cfg.project_bess.ramp_cache_enable = true;
+cfg.project_bess.site_vom_USD_per_MWh = 0;
+cfg.project_bess.site_bess_power_max_ratio = 1.0;
+cfg.project_bess.site_bess_energy_max_ratio = cfg.project_bess.duration_h * cfg.project_bess.site_bess_power_max_ratio;
+cfg.project_bess.allow_grid_output_above_wind_capacity = false;
+cfg.project_bess.ramp_cache_enable = false;
 cfg.project_bess.ramp_cache_dir = fullfile(cfg.output_root, 'cache_project_ramp_profiles');
 
 cfg.storage = struct();
@@ -158,7 +163,11 @@ cfg.screen.min_capacity_MW = 1;
 cfg.screen.sort_metric = "raw_wind_lcoe";
 cfg.screen.max_packages_per_province_year = 200;
 cfg.screen.max_packages_years = 2050;
+% Current screening ranks raw wind packages before endogenous site-BESS sizing.
+% Use "raw_lcoe_plus_ramp_penalty" only as an explicit sensitivity.
 cfg.screen.package_score_metric = "unit_engineering_cost";
+cfg.screen.raw_lcoe_ramp_penalty_weight = 0;
+cfg.screen.raw_lcoe_ramp_penalty_quantile = "p90";
 
 cfg.solver = struct();
 cfg.solver.name = "gurobi";
@@ -169,6 +178,21 @@ cfg.solver.feasibility_tol = 1e-7;
 cfg.solver.optimality_tol = 1e-7;
 cfg.solver.method = 2;       % Barrier is substantially faster for the hourly LP.
 cfg.solver.crossover = 0;    % An interior solution is sufficient; residuals are checked explicitly.
+cfg.solver.numeric_focus = 1;
+cfg.solver.presolve = -1;
+cfg.solver.predual = -1;
+cfg.solver.presparsify = -1;
+cfg.solver.aggregate = -1;
+cfg.solver.scaleflag = -1;
+cfg.solver.barconvtol = 1e-8;
+cfg.solver.barhomogeneous = -1;
+cfg.solver.pdhg_convtol = 1e-6;
+cfg.solver.pdhg_abstol = 1e-6;
+cfg.solver.pdhg_reltol = 1e-6;
+cfg.solver.pdhg_iterlimit = inf;
+cfg.solver.pdhg_gpu = 0;
+cfg.solver.log_to_file = false;
+cfg.solver.log_dir = fullfile(cfg.output_root, 'gurobi_logs');
 
 cfg.run = struct();
 cfg.run.mode = "milestone_a";

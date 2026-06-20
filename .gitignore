@@ -19,6 +19,7 @@ tables*/
 *.m~
 *.tmp
 *.bak*
+tools/
 
 # Python/cache/editor metadata
 __pycache__/

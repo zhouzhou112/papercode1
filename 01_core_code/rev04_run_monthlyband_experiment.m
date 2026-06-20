@@ -37,15 +37,38 @@ elseif isfield(opts,'hourly_band_delta_low')
     cfg.delivery.hourly_band_delta_low_values = [];
 end
 cfg.delivery.annual_energy_tolerance = double(get_opt(opts,'annual_energy_tolerance',cfg.delivery.annual_energy_tolerance));
+cfg.solver.output_flag = double(get_opt(opts,'solver_output_flag',cfg.solver.output_flag));
 cfg.solver.time_limit_s = double(get_opt(opts,'solver_time_limit_s',cfg.solver.time_limit_s));
+cfg.solver.threads = double(get_opt(opts,'solver_threads',cfg.solver.threads));
 cfg.solver.method = double(get_opt(opts,'solver_method',cfg.solver.method));
 cfg.solver.crossover = double(get_opt(opts,'solver_crossover',cfg.solver.crossover));
+cfg.solver.numeric_focus = double(get_opt(opts,'solver_numeric_focus',cfg.solver.numeric_focus));
+cfg.solver.presolve = double(get_opt(opts,'solver_presolve',cfg.solver.presolve));
+cfg.solver.predual = double(get_opt(opts,'solver_predual',cfg.solver.predual));
+cfg.solver.presparsify = double(get_opt(opts,'solver_presparsify',cfg.solver.presparsify));
+cfg.solver.aggregate = double(get_opt(opts,'solver_aggregate',cfg.solver.aggregate));
+cfg.solver.scaleflag = double(get_opt(opts,'solver_scaleflag',cfg.solver.scaleflag));
+cfg.solver.barconvtol = double(get_opt(opts,'solver_barconvtol',cfg.solver.barconvtol));
+cfg.solver.barhomogeneous = double(get_opt(opts,'solver_barhomogeneous',cfg.solver.barhomogeneous));
+cfg.solver.pdhg_convtol = double(get_opt(opts,'solver_pdhg_convtol',cfg.solver.pdhg_convtol));
+cfg.solver.pdhg_abstol = double(get_opt(opts,'solver_pdhg_abstol',cfg.solver.pdhg_abstol));
+cfg.solver.pdhg_reltol = double(get_opt(opts,'solver_pdhg_reltol',cfg.solver.pdhg_reltol));
+cfg.solver.pdhg_iterlimit = double(get_opt(opts,'solver_pdhg_iterlimit',cfg.solver.pdhg_iterlimit));
+cfg.solver.pdhg_gpu = double(get_opt(opts,'solver_pdhg_gpu',cfg.solver.pdhg_gpu));
+cfg.solver.log_to_file = logical(get_opt(opts,'solver_log_to_file',cfg.solver.log_to_file));
+cfg.solver.log_dir = string(get_opt(opts,'solver_log_dir',cfg.solver.log_dir));
+cfg = rev04_configure_gurobi(cfg, opts);
 cfg.screen.max_packages_per_province_year = double(get_opt(opts,'max_packages_per_province_year',cfg.screen.max_packages_per_province_year));
 cfg.screen.max_packages_years = double(get_opt(opts,'max_packages_years',cfg.screen.max_packages_years));
 if isfield(opts,'province_hourly_band')
     cfg.delivery.province_hourly_band = opts.province_hourly_band;
 end
-resume_completed_lp = logical(get_opt(opts,'resume_completed_lp',true));
+if isfield(opts,'resume_completed_lp')
+    resume_completed_lp = logical(opts.resume_completed_lp);
+else
+    resume_completed_lp = ~(isfield(cfg,'project_bess') && isfield(cfg.project_bess,'mode') && ...
+        string(cfg.project_bess.mode) == "unified_lp");
+end
 cfg.dispatch_tiebreak.enable = logical(get_opt(opts,'dispatch_tiebreak_enable',cfg.dispatch_tiebreak.enable));
 cfg.dispatch_tiebreak.system_curtailment_cost_USD_per_MWh = double(get_opt(opts,'dispatch_tiebreak_system_curtailment_cost_USD_per_MWh',cfg.dispatch_tiebreak.system_curtailment_cost_USD_per_MWh));
 cfg.dispatch_tiebreak.pdel_level_cost_USD_per_MWh = double(get_opt(opts,'dispatch_tiebreak_pdel_level_cost_USD_per_MWh',cfg.dispatch_tiebreak.pdel_level_cost_USD_per_MWh));
@@ -66,6 +89,12 @@ if ~isfolder(od), mkdir(od); end
 figdir = fullfile(od, 'figures'); if ~isfolder(figdir), mkdir(figdir); end
 hourdir = fullfile(od, 'hourly'); if ~isfolder(hourdir), mkdir(hourdir); end
 lpdir = fullfile(od, 'lp_results'); if ~isfolder(lpdir), mkdir(lpdir); end
+if cfg.solver.log_to_file
+    if ~isfield(opts,'solver_log_dir') || strlength(string(opts.solver_log_dir)) == 0
+        cfg.solver.log_dir = string(fullfile(od, 'gurobi_logs'));
+    end
+    if ~isfolder(char(cfg.solver.log_dir)), mkdir(char(cfg.solver.log_dir)); end
+end
 
 rev04_audit_raw_wind_ramp(I, cfg, fullfile(od, 'qa_raw_wind_ramp_distribution.csv'));
 write_manifest(cfg, provinces, cases, years, opts, od);
@@ -100,13 +129,21 @@ for ci = 1:numel(cases)
             assets{p}=rev04_apply_replacements(assets{p},cost,year,ccase);
             cprov = apply_province_hourly_band_override(ccase, provinces(p));
             result_file = fullfile(lpdir, sprintf('result_%s_%s_%d.mat', char(sc), char(provinces(p)), year));
+            loaded_lp = false;
             if resume_completed_lp && isfile(result_file)
                 S = load(result_file, 'r');
                 r = S.r;
-                if ccase.run.verbose
-                    fprintf('[ResumeLP] loaded %s %s %d\n', char(sc), char(provinces(p)), year);
+                if is_unified_lp_result(r)
+                    loaded_lp = true;
+                    if ccase.run.verbose
+                        fprintf('[ResumeLP] loaded %s %s %d\n', char(sc), char(provinces(p)), year);
+                    end
+                elseif ccase.run.verbose
+                    fprintf('[ResumeLP] ignored stale result without unified-LP fields: %s %s %d\n', ...
+                        char(sc), char(provinces(p)), year);
                 end
-            else
+            end
+            if ~loaded_lp
                 r=rev04_solve_core_lp(I,cprov,provinces(p),year,cost,assets{p},"fixed_target",NaN);
                 save(result_file, 'r', '-v7.3');
             end
@@ -164,6 +201,10 @@ v = default;
 if isfield(opts,name), v = opts.(name); end
 end
 
+function tf = is_unified_lp_result(r)
+tf = isstruct(r) && isfield(r,'pgrid_MW') && isfield(r,'site_bess_P_add_MW') && isfield(r,'lp_size');
+end
+
 function write_manifest(cfg, provinces, cases, years, opts, od)
 fid = fopen(fullfile(od,'run_manifest.txt'),'w');
 fprintf(fid,'revision=%s\n',cfg.revision);
@@ -189,8 +230,27 @@ fprintf(fid,'hourly_band_delta_low_years=%s\n',mat2str(cfg.delivery.hourly_band_
 fprintf(fid,'hourly_band_delta_low_values=%s\n',mat2str(cfg.delivery.hourly_band_delta_low_values));
 fprintf(fid,'annual_energy_tolerance=%.6g\n',cfg.delivery.annual_energy_tolerance);
 fprintf(fid,'solver_time_limit_s=%.6g\n',cfg.solver.time_limit_s);
+fprintf(fid,'solver_threads=%.6g\n',cfg.solver.threads);
 fprintf(fid,'solver_method=%.6g\n',cfg.solver.method);
 fprintf(fid,'solver_crossover=%.6g\n',cfg.solver.crossover);
+fprintf(fid,'solver_numeric_focus=%.6g\n',cfg.solver.numeric_focus);
+fprintf(fid,'solver_presolve=%.6g\n',cfg.solver.presolve);
+fprintf(fid,'solver_predual=%.6g\n',cfg.solver.predual);
+fprintf(fid,'solver_presparsify=%.6g\n',cfg.solver.presparsify);
+fprintf(fid,'solver_aggregate=%.6g\n',cfg.solver.aggregate);
+fprintf(fid,'solver_scaleflag=%.6g\n',cfg.solver.scaleflag);
+fprintf(fid,'solver_barconvtol=%.6g\n',cfg.solver.barconvtol);
+fprintf(fid,'solver_barhomogeneous=%.6g\n',cfg.solver.barhomogeneous);
+fprintf(fid,'solver_pdhg_convtol=%.6g\n',cfg.solver.pdhg_convtol);
+fprintf(fid,'solver_pdhg_abstol=%.6g\n',cfg.solver.pdhg_abstol);
+fprintf(fid,'solver_pdhg_reltol=%.6g\n',cfg.solver.pdhg_reltol);
+fprintf(fid,'solver_pdhg_iterlimit=%.6g\n',cfg.solver.pdhg_iterlimit);
+fprintf(fid,'solver_pdhg_gpu=%.6g\n',cfg.solver.pdhg_gpu);
+fprintf(fid,'solver_log_to_file=%d\n',cfg.solver.log_to_file);
+fprintf(fid,'solver_log_dir=%s\n',cfg.solver.log_dir);
+if isfield(cfg.solver,'gurobi_home')
+    fprintf(fid,'solver_gurobi_home=%s\n',cfg.solver.gurobi_home);
+end
 fprintf(fid,'max_packages_per_province_year=%.6g\n',cfg.screen.max_packages_per_province_year);
 fprintf(fid,'max_packages_years=%s\n',mat2str(cfg.screen.max_packages_years));
 fprintf(fid,'package_score_metric=%s\n',cfg.screen.package_score_metric);
@@ -311,24 +371,55 @@ end
 function row = project_qa_row(r, scenario)
 take=find(r.x>1e-7); P=r.packages;
 if isempty(take) || r.wind_cap_add_MW<=1e-9
-    ramp_limit=NaN; raw50=NaN; raw85=NaN; raw90=NaN; raw95=NaN; postmax=NaN; post95=NaN; ratio=NaN;
+    ramp_limit=NaN; raw50=NaN; raw85=NaN; raw90=NaN; raw95=NaN; ratio=NaN;
 else
     w=P.cap_MW(take).*r.x(take);
     ramp_limit=max(P.ramp_limit_pu_per_h(take));
     raw50=wavg(P.raw_ramp_p50(take),w); raw85=wavg(P.raw_ramp_p85(take),w);
     raw90=wavg(P.raw_ramp_p90(take),w); raw95=wavg(P.raw_ramp_p95(take),w);
-    postmax=max(P.post_ramp_max(take)); post95=wavg(P.post_ramp_p95(take),w);
     ratio=r.project_bess_P_add_MW/r.wind_cap_add_MW;
 end
+site_bess_P_MW = field_sum(r,'site_bess_P_add_MW',field_scalar(r,'project_bess_P_add_MW',NaN));
+site_bess_E_MWh = field_sum(r,'site_bess_E_add_MWh',field_scalar(r,'project_bess_E_add_MWh',NaN));
+grid_ramp_violation_max_MW = field_scalar(r,'grid_ramp_violation_max_MW',NaN);
+grid_ramp_max_MW_per_h = field_scalar(r,'grid_ramp_max_MW_per_h',NaN);
+site_energy_balance_max_abs = field_scalar(r,'site_energy_balance_max_abs',NaN);
+site_soc_residual_max_abs = field_scalar(r,'site_soc_residual_max_abs',NaN);
+site_grid_capacity_violation_max_MW = field_scalar(r,'site_grid_capacity_violation_max_MW',NaN);
+site_curtailment_bound_violation_max_MW = field_scalar(r,'site_curtailment_bound_violation_max_MW',NaN);
 flag="ok";
 if isfinite(ratio) && ratio>1.0, flag="critical"; elseif isfinite(ratio) && ratio>0.5, flag="warning"; end
 row=table(r.province,r.year,string(scenario),ramp_limit,raw50,raw85,raw90,raw95, ...
-    postmax,post95,r.project_bess_P_add_MW,r.project_bess_E_add_MWh,ratio, ...
-    r.project_curt_MWh/1000,string(flag), ...
+    grid_ramp_violation_max_MW,grid_ramp_max_MW_per_h,site_energy_balance_max_abs, ...
+    site_soc_residual_max_abs,site_grid_capacity_violation_max_MW, ...
+    site_curtailment_bound_violation_max_MW,site_bess_P_MW,site_bess_E_MWh, ...
+    ratio,r.project_curt_MWh/1000,string(flag), ...
     'VariableNames',{'province','year','scenario','ramp_limit_pu_per_h', ...
     'raw_ramp_p50','raw_ramp_p85','raw_ramp_p90','raw_ramp_p95', ...
-    'post_ramp_max','post_ramp_p95','project_bess_P_MW','project_bess_E_MWh', ...
-    'project_bess_P_over_W','project_curtailment_GWh','warning_level'});
+    'grid_ramp_violation_max_MW','grid_ramp_max_MW_per_h','site_energy_balance_max_abs', ...
+    'site_soc_residual_max_abs','site_grid_capacity_violation_max_MW', ...
+    'site_curtailment_bound_violation_max_MW','site_bess_P_MW','site_bess_E_MWh', ...
+    'site_bess_P_over_W','project_curtailment_GWh','warning_level'});
+end
+
+function v = field_scalar(s, name, default)
+v = default;
+if isfield(s,name)
+    x = s.(name);
+    if ~isempty(x)
+        v = double(x(1));
+    end
+end
+end
+
+function v = field_sum(s, name, default)
+v = default;
+if isfield(s,name)
+    x = s.(name);
+    if ~isempty(x)
+        v = sum(double(x(:)));
+    end
+end
 end
 
 function row = h2_qa_row(r, scenario, cost)
